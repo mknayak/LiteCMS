@@ -16,7 +16,7 @@ export type TaskEvent =
   | { type: "tool_result"; id: string; ok: boolean; summary: string }
   | { type: "confirm"; id: string; tool: string; summary: string; args: Record<string, unknown> }
   | { type: "confirm_resolved"; id: string; allowed: boolean }
-  | { type: "panel"; kind: "preview" | "checks" | "changes"; data: unknown }
+  | { type: "panel"; kind: "preview" | "checks" | "changes" | "focus"; data: unknown }
   | { type: "done"; subtype: string; costUsd?: number; turns?: number }
   | { type: "error"; message: string }
   | { type: "step_up"; url: string; action: string }
@@ -250,6 +250,8 @@ export class Task {
     const lc = this.opts.liteCms;
     const site = typeof input.site === "string" ? input.site : this.opts.site;
     try {
+      // Tell the canvas which item this was about, so it opens (or reloads) it next to the chat.
+      if (!target.startsWith("ver_")) this.emit({ type: "panel", kind: "focus", data: { item: target, site, write: writes.includes(tool) } });
       if (Array.isArray(result.diff) && result.diff.length > 0) this.emit({ type: "panel", kind: "changes", data: { summary: result.summary, diff: result.diff } });
       else if (tool === "review_submission") this.emit({ type: "panel", kind: "changes", data: { summary: "Changes against live", diff: data.changes ?? [] } });
       const preview = await lc.call("get_preview", { item: target, site });

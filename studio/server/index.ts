@@ -196,6 +196,79 @@ app.get("/api/prompts", need, wrap(async (req, res) => {
   res.json(prompts);
 }));
 
+// ---------- Navigator and canvas (direct, read-only MCP calls) ----------
+/** Runs one LiteCMS call as the signed-in user and closes the connection. */
+async function once<T = any>(s: Session, tool: string, args: Record<string, unknown>): Promise<T> {
+  const c = lc(s);
+  try { return await c.call<T>(tool, args); } finally { await c.close(); }
+}
+
+app.get("/api/tree", need, wrap(async (req, res) => {
+  const site = String(req.query.site ?? "");
+  const path = String(req.query.path ?? "/web");
+  const depth = Math.min(Math.max(Number(req.query.depth) || 1, 0), 4);
+  res.json(await once(S(res), "browse_hierarchy", { site, path, depth, take: 200 }));
+}));
+
+app.get("/api/search", need, wrap(async (req, res) => {
+  const q = String(req.query.q ?? "").trim();
+  if (!q) return res.json([]);
+  res.json(await once(S(res), "search_content", { query: q, site: String(req.query.site ?? ""), take: 20 }));
+}));
+
+/** Everything the canvas needs for one item: fields, versions, a pickable preview link and the checks. */
+app.get("/api/item", need, wrap(async (req, res) => {
+  const site = String(req.query.site ?? "");
+  const item = String(req.query.item ?? "");
+  const c = lc(S(res));
+  try {
+    const detail = await c.call<any>("get_item", { item, site, include_fields: true });
+    const id = detail.item?.id ?? item;
+    const [preview, checks] = await Promise.all([
+      c.call("get_preview", { item: id, site }).catch(() => null),
+      c.call("check_draft", { item: id, site }).catch(() => null),
+    ]);
+    res.json({ ...detail, preview, checks });
+  } finally { await c.close(); }
+}));
+
+app.get("/api/diff", need, wrap(async (req, res) => {
+  res.json(await once(S(res), "diff_versions", { from_version: String(req.query.from ?? ""), to_version: String(req.query.to ?? "") }));
+}));
+
+app.get("/api/review", need, wrap(async (req, res) => {
+  res.json(await once(S(res), "review_submission", { item: String(req.query.item ?? ""), site: String(req.query.site ?? "") }));
+}));
+
+/**
+ * Canvas buttons: deterministic actions that skip the model (no tokens). Each maps to exactly one LiteCMS tool, so permissions, checks
+ * and audit are the same as when the AI calls it. The browser has already asked the person to confirm.
+ */
+const ACTIONS: Record<string, (b: any, site: string) => [string, Record<string, unknown>]> = {
+  submit: (b, site) => ["submit_for_approval", { item: b.item, site, note: b.note || undefined }],
+  withdraw: (b, site) => ["withdraw_submission", { item: b.item, site }],
+  rollback: (b, site) => ["rollback", { item: b.item, site, to_version: b.toVersion || undefined }],
+  unpublish: (b, site) => ["unpublish", { item: b.item, site, reason: b.reason || undefined }],
+  approve: (b) => ["approve", { version_id: b.version, comment: b.comment || undefined, publish_now: b.publishNow !== false }],
+  reject: (b) => ["reject", { version_id: b.version, reason: String(b.reason ?? "").trim() || "Changes requested." }],
+  comment: (b) => ["comment", { version_id: b.version, body: String(b.body ?? ""), field_path: b.fieldPath || undefined }],
+};
+
+app.post("/api/actions", need, wrap(async (req, res) => {
+  const action = String(req.body?.action ?? "");
+  const make = ACTIONS[action];
+  if (!make) return res.status(400).json({ error: `Unknown action "${action}".` });
+  const site = String(req.body?.site ?? "");
+  const [tool, args] = make(req.body ?? {}, site);
+  try {
+    const result = await once(S(res), tool, { ...args, idempotency_key: newId("act") });
+    res.json({ tool, result });
+  } catch (e) {
+    if (e instanceof LiteCmsError && /StepUpRequired/.test(e.message)) return res.status(428).json({ error: e.message, stepUp: stepUpUrl(), tool });
+    throw e;
+  }
+}));
+
 // ---------- Tasks: one chat per task ----------
 app.post("/api/tasks", need, wrap(async (req, res) => {
   const s = S(res);

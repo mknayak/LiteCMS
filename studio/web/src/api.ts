@@ -13,7 +13,7 @@ export type TaskEvent =
   | { type: "tool_result"; id: string; ok: boolean; summary: string }
   | { type: "confirm"; id: string; tool: string; summary: string; args: Record<string, unknown> }
   | { type: "confirm_resolved"; id: string; allowed: boolean }
-  | { type: "panel"; kind: "preview" | "checks" | "changes"; data: any }
+  | { type: "panel"; kind: "preview" | "checks" | "changes" | "focus"; data: any }
   | { type: "done"; subtype: string; costUsd?: number; turns?: number }
   | { type: "error"; message: string }
   | { type: "step_up"; url: string; action: string }
@@ -30,3 +30,21 @@ export async function api<T = any>(path: string, init?: { method?: string; body?
   if (!res.ok) throw new Error(json.error ?? `${res.status} ${res.statusText}`);
   return json as T;
 }
+
+/** Shapes returned by LiteCMS tools that the navigator and canvas read. */
+export type ItemSummary = {
+  id: string; site: string; kind: string; path: string; url?: string | null; name: string; schema?: string | null;
+  latestVersionId?: string | null; latestState?: string | null; liveVersionId?: string | null; archived: boolean;
+};
+export type TreeNode = { item: ItemSummary; childCount: number; children?: TreeNode[] | null };
+export type VersionSummary = { id: string; versionNo: number; state: string; locale: string; createdBy: string; updatedAt: string; title?: string | null; submitNote?: string | null };
+export type Finding = { check: string; severity: string; message: string; path?: string | null };
+export type Checks = { errors: number; warnings: number; findings: Finding[] };
+export type DiffEntry = { path: string; op: string; before?: unknown; after?: unknown };
+export type Preview = { versionId: string; url: string; jsonUrl: string; expiresAt: string; channels?: Array<{ channel: string; name: string; url: string; builtIn?: boolean }> };
+export type ItemDetail = {
+  item: ItemSummary; latest?: VersionSummary | null; live?: VersionSummary | null; versions: VersionSummary[];
+  fields?: Record<string, any> | null; meta?: Record<string, any> | null; preview?: Preview | null; checks?: Checks | null;
+};
+/** Something the author pointed at; sent with the next chat message so the AI knows what "this" is. */
+export type Pointer = { key: string; label: string; brief: string };

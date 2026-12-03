@@ -25,7 +25,23 @@ LiteCMS.MCP must be running (default `http://localhost:5080/mcp`).
 2. **Add an Anthropic key** in Settings: a site Admin sets one key per site; anyone can add a personal key, which takes precedence.
 3. Pick a **starter** (Create a page, Update an existing page, Resume my work, Review my queue), resume an item from **My work**, or type a request.
 
-Optional screenshots in the Preview tab: `npx playwright install chromium`.
+Optional: `GET /api/screenshot` (full-page PNG of a preview link) needs `npx playwright install chromium`.
+
+## The three panes
+
+| Pane | What it's for | How |
+|---|---|---|
+| **Navigator** (left) | Seeing what exists: my work, the page tree (`/web`), shared content (`/data`), search | Read-only: `browse_hierarchy`, `search_content`, `my_work`. Opening an item shows it in the canvas and adds it to the chat context |
+| **Chat** (middle) | Creating and changing things | The agent, as before. Starters and common prompts come from `list_prompt_templates`. Context chips (the open item, a picked block) travel with the next message as a short `[Studio context]` block |
+| **Canvas** (right) | Proof | Preview, Zones and blocks, Changes, Checks, JSON, History, from `get_item`, `get_preview`, `check_draft`, `diff_versions`. Clicking a block in the preview (or in Zones and blocks) points at it in chat |
+
+The preview loads `get_preview`'s signed link with `?pick=1`, which makes LiteCMS add a small picker script (hover outline, click posts the block id to Studio). The iframe runs scripts but without `allow-same-origin`, so the preview can't reach Studio. Published pages never get the script.
+
+**Buttons, not prompts, for deterministic actions.** Submit for review, Withdraw, Unpublish, Make live again (rollback), and the approver's Approve and publish / Request changes each call exactly one LiteCMS tool through `POST /api/actions`, after a confirm step in the button. No model, no tokens; permissions, checks, step-up and audit are LiteCMS's as usual.
+
+**Approver view.** Users with the approver (or admin) role get an Author / Approver switch. The approver view is a review screen: the queue (`approval_queue`), check results grouped by check, the diff against live, affected live pages, comments, a note, and the two decisions (`review_submission`, `approve`, `reject`). "Ask AI about it" opens a chat task for the submission.
+
+On screens under 980px the author view shows one pane at a time with tabs.
 
 ## How it follows the design
 

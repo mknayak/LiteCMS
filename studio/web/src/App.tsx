@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, type Me, type Prompt, type TaskEvent } from "./api";
+import {
+  api, type Checks, type DiffEntry, type ItemDetail, type ItemSummary, type Me, type Pointer, type Prompt, type TaskEvent, type TreeNode,
+} from "./api";
 
 export function App() {
   const [me, setMe] = useState<Me | null | undefined>(undefined);
@@ -29,21 +31,25 @@ function Login({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
   return (
     <div className="center">
       <div className="card login">
-        <h1>LiteCMS Studio</h1>
+        <h1 className="brand">LiteCMS <b>Studio</b></h1>
         <p className="muted">Sign in with your LiteCMS account: a passkey, your organisation's sign-in, or an email code with your authenticator app.</p>
         {error && <div className="error">{error}</div>}
-        <a className="button" href="/api/oauth/start">Sign in with LiteCMS</a>
+        <a className="btn pri" href="/api/oauth/start">Sign in with LiteCMS</a>
         {apiKeyLogin && (
           <form onSubmit={submit}>
             <p className="muted">Development: or paste a personal API key.</p>
             <input type="password" placeholder="lcms_…" value={key} onChange={(e) => setKey(e.target.value)} />
-            <button disabled={busy || !key}>{busy ? "Signing in…" : "Use API key"}</button>
+            <button className="btn" disabled={busy || !key}>{busy ? "Signing in…" : "Use API key"}</button>
           </form>
         )}
       </div>
     </div>
   );
 }
+
+// ------------------------------------------------------------------------------------------------------------------
+// Studio shell: navigator (see), chat (do), canvas (prove). Approvers get a review screen instead.
+// ------------------------------------------------------------------------------------------------------------------
 
 type ChatItem =
   | { kind: "user"; text: string }
@@ -53,29 +59,65 @@ type ChatItem =
   | { kind: "info"; text: string; tone?: "error" }
   | { kind: "step_up"; url: string; action: string };
 
-type Panel = { preview?: any; checks?: any; changes?: any };
+type Notice = { text: string; tone?: "error" | "ok"; stepUp?: string };
+type Pane = "nav" | "chat" | "canvas";
 
 function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
-  const sites = me.sites.length > 0 ? me.sites : [];
-  const [site, setSite] = useState(() => localStorage.getItem("studio.site") ?? sites[0]?.site ?? "");
+  const sites = me.sites;
+  const [site, setSite] = useState(() => readStore("studio.site") ?? sites[0]?.site ?? "");
   const roles = useMemo(() => [...new Set([...me.globalRoles, ...(sites.find((s) => s.site === site)?.roles ?? [])])], [me, site, sites]);
+  const canApprove = roles.includes("approver") || roles.includes("admin");
+  const [mode, setMode] = useState<"author" | "approver">("author");
+  const [pane, setPane] = useState<Pane>("chat");
   const [prompts, setPrompts] = useState<Prompt[]>([]);
   const [work, setWork] = useState<any>(null);
   const [taskId, setTaskId] = useState<string | null>(null);
   const [chat, setChat] = useState<ChatItem[]>([]);
-  const [panel, setPanel] = useState<Panel>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [placeholderPrompt, setPlaceholderPrompt] = useState<Prompt | null>(null);
+  const [openItem, setOpenItem] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ItemDetail | null>(null);
+  const [detailError, setDetailError] = useState("");
+  const [taskChanges, setTaskChanges] = useState<{ summary?: string; diff: DiffEntry[] } | null>(null);
+  const [pointers, setPointers] = useState<Pointer[]>([]);
+  const [treeTick, setTreeTick] = useState(0);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [navCollapsed, setNavCollapsed] = useState(() => readStore("studio.navCollapsed") === "1");
+  useEffect(() => { writeStore("studio.navCollapsed", navCollapsed ? "1" : "0"); }, [navCollapsed]);
   const source = useRef<EventSource | null>(null);
+  const openRef = useRef<string | null>(null);
+  openRef.current = openItem;
 
-  useEffect(() => { try { localStorage.setItem("studio.site", site); } catch { /* storage may be unavailable */ } }, [site]);
+  useEffect(() => { writeStore("studio.site", site); }, [site]);
+  useEffect(() => { if (!canApprove) setMode("author"); }, [canApprove]);
+  useEffect(() => { if (!notice || notice.stepUp) return; const t = setTimeout(() => setNotice(null), 4000); return () => clearTimeout(t); }, [notice]);
 
   const refreshWork = useCallback(() => {
     if (!site) return;
     api("/api/work?site=" + encodeURIComponent(site)).then(setWork).catch(() => setWork(null));
   }, [site]);
+
+  const loadItem = useCallback(async (item: string) => {
+    setDetailError("");
+    try { setDetail(await api<ItemDetail>(`/api/item?site=${encodeURIComponent(site)}&item=${encodeURIComponent(item)}`)); }
+    catch (e) { setDetailError((e as Error).message); }
+  }, [site]);
+
+  const open = useCallback((item: string, opts?: { point?: boolean; label?: string }) => {
+    setOpenItem(item);
+    setTaskChanges(null);
+    void loadItem(item);
+    if (opts?.point !== false) setPointers((p) => [...p.filter((x) => !x.key.startsWith("item:")), itemPointer(item, opts?.label ?? item)]);
+    setPane("canvas");
+  }, [loadItem]);
+
+  // When the item loads, give the item pointer its real name and URL.
+  useEffect(() => {
+    if (!detail) return;
+    setPointers((p) => p.map((x) => (x.key.startsWith("item:") ? itemPointer(detail.item.id, label(detail.item), detail) : x)));
+  }, [detail]);
 
   useEffect(() => {
     if (!site) return;
@@ -83,9 +125,15 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
     refreshWork();
   }, [site, refreshWork]);
 
+  const afterChange = useCallback(() => {
+    refreshWork();
+    setTreeTick((t) => t + 1);
+    if (openRef.current) void loadItem(openRef.current);
+  }, [refreshWork, loadItem]);
+
   const onEvent = useCallback((e: TaskEvent) => {
     switch (e.type) {
-      case "user": setChat((c) => [...c, { kind: "user", text: e.text }]); break;
+      case "user": setChat((c) => [...c, { kind: "user", text: stripContext(e.text) }]); break;
       case "delta":
         setChat((c) => {
           const last = c[c.length - 1];
@@ -101,10 +149,18 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
       case "confirm_resolved":
         setChat((c) => c.map((i) => (i.kind === "confirm" && i.id === e.id ? { ...i, state: e.allowed ? "allowed" : "declined" } : i)));
         break;
-      case "panel": setPanel((p) => ({ ...p, [e.kind]: e.data })); break;
+      case "panel":
+        if (e.kind === "focus") {
+          const item = String(e.data?.item ?? "");
+          if (!item) break;
+          if (item !== openRef.current) { setOpenItem(item); setTaskChanges(null); }
+          void loadItem(item);
+          if (e.data?.write) { setTreeTick((t) => t + 1); refreshWork(); }
+        } else if (e.kind === "changes") setTaskChanges(e.data);
+        break;
       case "done":
         setBusy(false);
-        refreshWork();
+        afterChange();
         if (e.subtype !== "success") setChat((c) => [...c, { kind: "info", tone: "error", text: doneMessage(e.subtype) }]);
         else if (e.costUsd !== undefined) setChat((c) => [...c, { kind: "info", text: `Done · ${e.turns ?? 0} turns · $${e.costUsd!.toFixed(3)}` }]);
         break;
@@ -112,29 +168,13 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
       case "step_up": setChat((c) => [...c, { kind: "step_up", url: e.url, action: e.action }]); break;
       case "closed": setBusy(false); break;
     }
-  }, [refreshWork]);
+  }, [afterChange, loadItem, refreshWork]);
 
   const listen = (id: string) => {
     source.current?.close();
     const es = new EventSource(`/api/tasks/${id}/events`);
     es.onmessage = (m) => onEvent(JSON.parse(m.data));
     source.current = es;
-  };
-
-  const startTask = async (body: Record<string, unknown>) => {
-    setError("");
-    if (taskId) await closeTask();
-    setChat([]);
-    setPanel({});
-    setBusy(true);
-    try {
-      const { id } = await api<{ id: string }>("/api/tasks", { body: { site, ...body } });
-      setTaskId(id);
-      listen(id);
-    } catch (e) {
-      setBusy(false);
-      setError((e as Error).message);
-    }
   };
 
   const closeTask = async () => {
@@ -145,10 +185,30 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
     setBusy(false);
   };
 
-  const send = async (text: string) => {
-    if (!taskId) return startTask({ text });
+  const startTask = async (body: Record<string, unknown>) => {
+    setError("");
+    if (taskId) await closeTask();
+    setChat([]);
     setBusy(true);
-    await api(`/api/tasks/${taskId}/messages`, { body: { text } }).catch((e) => { setBusy(false); setError((e as Error).message); });
+    setMode("author");
+    setPane("chat");
+    try {
+      const { id } = await api<{ id: string }>("/api/tasks", { body: { site, ...body } });
+      setTaskId(id);
+      listen(id);
+    } catch (e) {
+      setBusy(false);
+      setError((e as Error).message);
+    }
+  };
+
+  /** Pointers travel with the message as a short context block; the chat shows only what the person typed. */
+  const send = async (text: string) => {
+    const full = withContext(text, pointers);
+    setPointers((p) => p.filter((x) => x.key.startsWith("item:")));
+    if (!taskId) return startTask({ text: full });
+    setBusy(true);
+    await api(`/api/tasks/${taskId}/messages`, { body: { text: full } }).catch((e) => { setBusy(false); setError((e as Error).message); });
   };
 
   const confirm = (id: string, allow: boolean) => taskId && api(`/api/tasks/${taskId}/confirm`, { body: { id, allow } });
@@ -156,105 +216,307 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
   const usePrompt = (p: Prompt) => {
     const extra = p.placeholders.filter((x) => x !== "site");
     if (extra.length > 0) setPlaceholderPrompt(p);
-    else startTask({ promptId: p.id });
+    else void startTask({ promptId: p.id, text: contextOnly(pointers) });
   };
 
-  const starters = prompts.filter((p) => p.starter);
-  const others = prompts.filter((p) => !p.starter);
+  /** Canvas and review buttons: one LiteCMS tool each, no model. */
+  const act = async (action: string, body: Record<string, unknown>, done: string) => {
+    try {
+      await api("/api/actions", { body: { site, action, ...body } });
+      setNotice({ text: done, tone: "ok" });
+      afterChange();
+      return true;
+    } catch (e) {
+      const msg = (e as Error).message;
+      if (/StepUpRequired/.test(msg)) {
+        const cfg = await api<{ stepUpUrl: string }>("/api/auth-config").catch(() => null);
+        setNotice({ text: "Confirm it's you in LiteCMS, then press the button again.", stepUp: cfg?.stepUpUrl });
+      } else setNotice({ text: msg, tone: "error" });
+      return false;
+    }
+  };
+
+  const point = (p: Pointer) => { setPointers((list) => [...list.filter((x) => x.key !== p.key && !x.key.startsWith("block:")), p]); setPane("chat"); };
+  const newChat = () => { void closeTask(); setChat([]); setPointers((p) => p.filter((x) => x.key.startsWith("item:"))); };
 
   return (
-    <div className="studio">
-      <header>
-        <strong>LiteCMS Studio</strong>
-        <select value={site} onChange={(e) => { setSite(e.target.value); void closeTask(); setChat([]); setPanel({}); }}>
-          {sites.map((s) => <option key={s.site} value={s.site}>{s.name} ({s.site})</option>)}
+    <div className={`studio ${mode}`}>
+      <header className="top">
+        <span className="brand">LiteCMS <b>Studio</b></span>
+        <select aria-label="Site" value={site} onChange={(e) => { setSite(e.target.value); void closeTask(); setChat([]); setDetail(null); setOpenItem(null); setPointers([]); }}>
+          {sites.map((s) => <option key={s.site} value={s.site}>{s.name}</option>)}
         </select>
-        <span className="muted roles">{roles.join(" · ")}</span>
-        <span className="spacer" />
-        <button className="ghost" onClick={() => setShowSettings(true)}>Settings</button>
-        <span className="muted">{me.user.name || me.user.email}</span>
-        <button className="ghost" onClick={onSignOut}>Sign out</button>
+        <span className="sp" />
+        {canApprove && (
+          <div className="seg" role="group" aria-label="View">
+            <button className={mode === "author" ? "on" : ""} onClick={() => setMode("author")}>Author</button>
+            <button className={mode === "approver" ? "on" : ""} onClick={() => setMode("approver")}>
+              Approver{work?.queue?.length ? ` (${work.queue.length})` : ""}
+            </button>
+          </div>
+        )}
+        <button className="btn ghost hide-sm" onClick={() => setShowSettings(true)}>Settings</button>
+        <button className="av" title={`${me.user.email} · Settings`} aria-label="Account and settings" onClick={() => setShowSettings(true)}>{(me.user.name || me.user.email || "?").slice(0, 1).toUpperCase()}</button>
+        <button className="btn ghost hide-sm" onClick={onSignOut}>Sign out</button>
       </header>
 
-      <aside className="left">
-        <section>
-          <h3>Start</h3>
-          {starters.map((p) => <button key={p.id} className="starter" onClick={() => usePrompt(p)}>{p.title}</button>)}
-          {others.length > 0 && (
-            <details>
-              <summary>More prompts</summary>
-              {others.map((p) => <button key={p.id} className="link" onClick={() => usePrompt(p)}>{p.title}</button>)}
-            </details>
-          )}
-        </section>
-        <WorkList work={work} onResume={(itemId) => startTask({ resumeItem: itemId })}
-          onReview={(itemId) => startTask({ text: `Review the submission for ${itemId}: summarise what changed, the check results and which live pages are affected. Don't approve until I say so.` })} />
-      </aside>
+      {mode === "author" ? (
+        <>
+          <nav className="mtabs">
+            {(["nav", "chat", "canvas"] as Pane[]).map((p) => (
+              <button key={p} className={pane === p ? "on" : ""} onClick={() => setPane(p)}>{{ nav: "Navigator", chat: "Chat", canvas: "Canvas" }[p]}</button>
+            ))}
+          </nav>
+          <div className={`panes ${navCollapsed ? "nav-collapsed" : ""}`}>
+            <Navigator site={site} work={work} tick={treeTick} openItem={openItem} openPath={detail?.item.path ?? null} visible={pane === "nav"}
+              collapsed={navCollapsed} onCollapse={setNavCollapsed} onOpen={(id, name) => open(id, { label: name })} />
+            <section className={`pane chat-pane ${pane === "chat" ? "show" : ""}`}>
+              <div className="ph">
+                <h2>Chat</h2><span className="sp" />
+                {busy && taskId && <button className="chip" onClick={() => api(`/api/tasks/${taskId}/interrupt`, { method: "POST" })}>Stop</button>}
+                {(taskId || chat.length > 0) && <button className="chip" onClick={newChat}>New chat</button>}
+              </div>
+              {chat.length === 0
+                ? <Start prompts={prompts} siteName={sites.find((s) => s.site === site)?.name ?? site} onPrompt={usePrompt} onSend={send} />
+                : <Chat items={chat} busy={busy} onConfirm={confirm} onSend={send} />}
+              {error && <div className="error banner">{error}</div>}
+              <Composer busy={busy} hasTask={!!taskId} pointers={pointers} onSend={send}
+                onDrop={(key) => setPointers((p) => p.filter((x) => x.key !== key))} />
+            </section>
+            <Canvas visible={pane === "canvas"} detail={detail} error={detailError} openItem={openItem} roles={roles} taskChanges={taskChanges}
+              pointers={pointers} onPoint={point} onAct={act} onReload={() => openItem && loadItem(openItem)} />
+          </div>
+        </>
+      ) : (
+        <Approver site={site} queue={work?.queue ?? []} onAct={act}
+          onAskAi={(item) => startTask({ text: `Review the submission for ${item}: summarise what changed, the check results and which live pages are affected. Don't approve until I say so.` })} />
+      )}
 
-      <main>
-        <Chat items={chat} busy={busy} onConfirm={confirm} onSend={send} />
-        {error && <div className="error banner">{error}</div>}
-        <Composer busy={busy} hasTask={!!taskId} onSend={send}
-          onNew={() => { void closeTask(); setChat([]); setPanel({}); }}
-          onStop={() => taskId && api(`/api/tasks/${taskId}/interrupt`, { method: "POST" })} />
-      </main>
-
-      <SidePanel panel={panel} />
-
-      {showSettings && <Settings site={site} onClose={() => setShowSettings(false)} />}
+      {notice && (
+        <div className={`toast ${notice.tone ?? ""}`} role="status">
+          {notice.text}
+          {notice.stepUp && <> <a href={`${notice.stepUp}?return=/step-up/done`} target="_blank" rel="noopener">Confirm in LiteCMS</a></>}
+          <button className="x" aria-label="Dismiss" onClick={() => setNotice(null)}>×</button>
+        </div>
+      )}
+      {showSettings && <Settings site={site} email={me.user.email} onSignOut={onSignOut} onClose={() => setShowSettings(false)} />}
       {placeholderPrompt && (
         <PlaceholderForm prompt={placeholderPrompt} onCancel={() => setPlaceholderPrompt(null)}
-          onSubmit={(args) => { setPlaceholderPrompt(null); void startTask({ promptId: placeholderPrompt.id, args }); }} />
+          onSubmit={(args) => { setPlaceholderPrompt(null); void startTask({ promptId: placeholderPrompt.id, args, text: contextOnly(pointers) }); }} />
       )}
     </div>
   );
 }
 
-function doneMessage(subtype: string) {
-  if (subtype === "error_max_turns") return "Stopped: this task reached its turn limit. Start a new task to continue (your drafts are saved).";
-  if (subtype === "error_max_budget_usd") return "Stopped: this task reached its budget cap. Start a new task to continue (your drafts are saved).";
-  return "The task stopped because of an error.";
-}
+// ------------------------------------------------------------------------------------------------------------------
+// Navigator: read-only. Three views (pages, content, my work), one line per item, a status dot instead of a badge.
+// Clicking opens the item in the canvas and points at it in chat.
+// ------------------------------------------------------------------------------------------------------------------
 
-function WorkList({ work, onResume, onReview }: { work: any; onResume: (id: string) => void; onReview: (id: string) => void }) {
-  if (!work) return null;
-  const groups: Array<[string, any[]]> = [
-    ["Rejected", work.work?.rejected ?? []],
-    ["Drafts", work.work?.drafts ?? []],
-    ["Pending approval", work.work?.pending ?? []],
+type NavView = "pages" | "content" | "mine";
+
+function Navigator({ site, work, tick, openItem, openPath, visible, collapsed, onCollapse, onOpen }: {
+  site: string; work: any; tick: number; openItem: string | null; openPath: string | null; visible: boolean;
+  collapsed: boolean; onCollapse: (c: boolean) => void; onOpen: (id: string, name: string) => void;
+}) {
+  const [view, setView] = useState<NavView>(() => (readStore("studio.nav") as NavView) || "pages");
+  const [q, setQ] = useState("");
+  const [hits, setHits] = useState<any[] | null>(null);
+  const [roots, setRoots] = useState<Record<string, TreeNode | null>>({});
+  const [rootError, setRootError] = useState("");
+
+  useEffect(() => { writeStore("studio.nav", view); }, [view]);
+  useEffect(() => {
+    if (!site) return;
+    setRootError("");
+    Promise.all(["/web", "/data"].map((p) => api<TreeNode>(`/api/tree?site=${encodeURIComponent(site)}&path=${p}&depth=2`).catch(() => null)))
+      .then(([web, data]) => { setRoots({ web, data }); if (!web && !data) setRootError("Couldn't load the content tree."); });
+  }, [site, tick]);
+  useEffect(() => {
+    if (!q.trim()) { setHits(null); return; }
+    const t = setTimeout(() => {
+      api<any[]>(`/api/search?site=${encodeURIComponent(site)}&q=${encodeURIComponent(q)}`).then(setHits).catch(() => setHits([]));
+    }, 250);
+    return () => clearTimeout(t);
+  }, [q, site]);
+  // Opening something from chat or search switches to the tab it lives in.
+  useEffect(() => {
+    if (!openPath || view === "mine") return;
+    if (openPath.startsWith("/data") && view !== "content") setView("content");
+    else if (openPath.startsWith("/web") && view !== "pages") setView("pages");
+  }, [openPath]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const mine: Array<[string, string, any[]]> = [
+    ["Returned", "returned", work?.work?.rejected ?? []],
+    ["In review", "review", work?.work?.pending ?? []],
+    ["Drafts", "draft", work?.work?.drafts ?? []],
   ];
+  const mineCount = mine.reduce((n, [, , l]) => n + l.length, 0);
+  const returned = mine[0][2].length;
+
+  if (collapsed) return (
+    <section className={`pane nav-pane rail ${visible ? "show" : ""}`}>
+      <button className="rail-btn" aria-label="Show navigator" title="Show navigator" onClick={() => onCollapse(false)}>»</button>
+      {mineCount > 0 && <button className="rail-btn" title={`My work: ${mineCount}`} onClick={() => { setView("mine"); onCollapse(false); }}>
+        <span className={`cnt ${returned ? "err" : ""}`}>{mineCount}</span></button>}
+    </section>
+  );
+
   return (
-    <>
-      {work.work && (
-        <section>
-          <h3>My work</h3>
-          {groups.every(([, l]) => l.length === 0) && <p className="muted small">Nothing in progress.</p>}
-          {groups.map(([label, list]) => list.length > 0 && (
-            <div key={label}>
-              <div className="group">{label}</div>
-              {list.map((w: any) => (
-                <button key={w.version.id} className="work" onClick={() => onResume(w.item.id)} title="Resume in a new task">
-                  <span>{w.item.url ?? w.item.path}</span>
-                  <small>{w.item.name}{w.comments?.length ? ` · ${w.comments.length} comment(s)` : ""}</small>
-                </button>
-              ))}
-            </div>
-          ))}
-        </section>
-      )}
-      {work.queue && (
-        <section>
-          <h3>Approval queue</h3>
-          {work.queue.length === 0 && <p className="muted small">Nothing waiting.</p>}
-          {work.queue.map((q: any) => (
-            <button key={q.version.id} className="work" onClick={() => onReview(q.item.id)}>
-              <span>{q.item.url ?? q.item.path} <em className={`risk ${q.risk}`}>{q.risk}</em></span>
-              <small>{q.version.state.replace("_", " ")} · {q.ageHours}h · {q.checkErrors ?? 0} errors, {q.checkWarnings ?? 0} warnings</small>
+    <section className={`pane nav-pane ${visible ? "show" : ""}`}>
+      <div className="nav-head">
+        <div className="tabs3" role="tablist" aria-label="Navigator view">
+          {(["pages", "content", "mine"] as NavView[]).map((v) => (
+            <button key={v} role="tab" aria-selected={view === v} className={view === v ? "on" : ""} onClick={() => { setView(v); setQ(""); }}>
+              {{ pages: "Pages", content: "Content", mine: "Mine" }[v]}
+              {v === "mine" && mineCount > 0 && <em className={`cnt ${returned ? "err" : ""}`}>{mineCount}</em>}
             </button>
           ))}
-        </section>
-      )}
+        </div>
+        <button className="icon-btn hide-sm" aria-label="Hide navigator" title="Hide navigator" onClick={() => onCollapse(true)}>«</button>
+      </div>
+      <div className="search">
+        <input type="search" placeholder={view === "content" ? "Search content" : view === "mine" ? "Search everything" : "Search pages"} aria-label="Search"
+          value={q} onChange={(e) => setQ(e.target.value)} />
+      </div>
+      <div className="scrolly tree">
+        {hits ? (
+          <>
+            {hits.length === 0 && <p className="note">No matches.</p>}
+            {hits.map((h) => (
+              <Row key={h.itemId + h.jsonPath} name={h.title} sub={h.url ?? h.path} state={h.state} title={h.snippet}
+                on={openItem === h.itemId} onClick={() => onOpen(h.itemId, h.title)} />
+            ))}
+          </>
+        ) : view === "mine" ? (
+          <>
+            {mineCount === 0 && <p className="note">Nothing in progress. Drafts, submissions and anything sent back to you show up here.</p>}
+            {mine.map(([g, cls, list]) => list.length > 0 && (
+              <div key={g}>
+                <div className={`grp g-${cls}`}>{g} <span className="muted">{list.length}</span></div>
+                {list.map((w: any) => (
+                  <Row key={w.version.id} name={w.item.name} sub={w.item.url ?? w.item.path} stateClass={cls}
+                    note={w.comments?.length ? `${w.comments.length} comment${w.comments.length > 1 ? "s" : ""}` : undefined}
+                    on={openItem === w.item.id} onClick={() => onOpen(w.item.id, w.item.name)} />
+                ))}
+              </div>
+            ))}
+          </>
+        ) : (
+          <>
+            {rootError && <p className="note error">{rootError}</p>}
+            {view === "pages" && roots.web && <Branch site={site} node={roots.web} depth={-1} openItem={openItem} openPath={openPath} onOpen={onOpen} />}
+            {view === "content" && roots.data && <Branch site={site} node={roots.data} depth={-1} openItem={openItem} openPath={openPath} onOpen={onOpen} />}
+            {view === "pages" && roots.web?.childCount === 0 && <p className="note">No pages yet. Ask in chat to create one.</p>}
+          </>
+        )}
+      </div>
+      <div className="legend" aria-hidden="true">
+        <span><i className="sdot s-live" />Live</span><span><i className="sdot s-livedraft" />Live, edited</span>
+        <span><i className="sdot s-draft" />Draft</span><span><i className="sdot s-review" />Review</span><span><i className="sdot s-returned" />Returned</span>
+      </div>
+    </section>
+  );
+}
+
+/** The tree. depth -1 is the invisible root; nodes open by default down to the item that's open in the canvas. */
+function Branch({ site, node, depth, openItem, openPath, onOpen }: {
+  site: string; node: TreeNode; depth: number; openItem: string | null; openPath: string | null; onOpen: (id: string, name: string) => void;
+}) {
+  const [kids, setKids] = useState<TreeNode[] | null>(node.children ?? null);
+  const onPath = !!openPath && openPath.startsWith(node.item.path + "/");
+  // Small sections start open one level deep; big ones stay closed until clicked.
+  const [expanded, setExpanded] = useState(depth < 0 || onPath || (depth === 0 && node.childCount > 0 && node.childCount <= 8));
+  useEffect(() => { setKids(node.children ?? null); }, [node]);
+  useEffect(() => { if (onPath) setExpanded(true); }, [onPath]);
+  useEffect(() => {
+    if (expanded && !kids && node.childCount > 0)
+      api<TreeNode>(`/api/tree?site=${encodeURIComponent(site)}&path=${encodeURIComponent(node.item.path)}&depth=1`)
+        .then((t) => setKids(t?.children ?? [])).catch(() => setKids([]));
+  }, [expanded, kids, node, site]);
+
+  const children = expanded && kids ? kids.filter((k) => !k.item.archived).map((k) => (
+    <Branch key={k.item.id} site={site} node={k} depth={depth + 1} openItem={openItem} openPath={openPath} onOpen={onOpen} />
+  )) : null;
+  if (depth < 0) return <>{children}</>;
+
+  const isFolder = node.item.kind === "section" || node.item.kind === "folder";
+  return (
+    <>
+      <Row depth={depth} name={node.item.name} sub={node.item.url ?? node.item.path}
+        state={isFolder ? undefined : node.item.latestState} live={!!node.item.liveVersionId} folder={isFolder}
+        count={isFolder ? node.childCount : undefined}
+        caret={node.childCount > 0 ? (expanded ? "open" : "closed") : undefined} onCaret={() => setExpanded(!expanded)}
+        on={openItem === node.item.id} onClick={() => (isFolder ? setExpanded(!expanded) : onOpen(node.item.id, node.item.name))} />
+      {children}
     </>
+  );
+}
+
+/** One line: caret, status dot, name. The URL and status are in the tooltip; the canvas header shows them in full. */
+function Row({ name, sub, state, live, stateClass, note, title, folder, count, depth = 0, caret, onCaret, on, onClick }: {
+  name: string; sub?: string | null; state?: string | null; live?: boolean; stateClass?: string; note?: string; title?: string;
+  folder?: boolean; count?: number; depth?: number; caret?: "open" | "closed"; onCaret?: () => void; on: boolean; onClick: () => void;
+}) {
+  const st = stateClass ? { cls: stateClass, text: "" } : state !== undefined ? statusOf(state, live) : null;
+  const tip = [name, sub, st?.text, note, title].filter(Boolean).join(" · ");
+  return (
+    <div className={`trow ${on ? "on" : ""} ${folder ? "folder" : ""}`} style={{ paddingLeft: 6 + depth * 16 }}>
+      {caret
+        ? <button className="caret" aria-label={caret === "open" ? `Collapse ${name}` : `Expand ${name}`} aria-expanded={caret === "open"} onClick={onCaret}>
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d={caret === "open" ? "M1 3l4 4 4-4" : "M3 1l4 4-4 4"} fill="none" stroke="currentColor" strokeWidth="1.6" /></svg>
+          </button>
+        : <span className="caret" />}
+      <button className="tname" title={tip} onClick={onClick} aria-current={on ? "page" : undefined}>
+        {st && <i className={`sdot s-${st.cls}`} aria-label={st.text || undefined} />}
+        <span className="nm">{name}</span>
+        {note && <span className="nt">{note}</span>}
+        {count !== undefined && <span className="nt">{count}</span>}
+      </button>
+    </div>
+  );
+}
+
+function statusOf(state?: string | null, live?: boolean): { cls: string; text: string } {
+  switch (state) {
+    case "published": return { cls: "live", text: "Live" };
+    case "pending_approval": return { cls: "review", text: "In review" };
+    case "approved": return { cls: "review", text: "Approved" };
+    case "rejected": return { cls: "returned", text: "Returned" };
+    case "draft": return live ? { cls: "livedraft", text: "Live, with unpublished edits" } : { cls: "draft", text: "Draft, not live" };
+    default: return { cls: "draft", text: (state ?? "").replace(/_/g, " ") };
+  }
+}
+
+function Badge({ state, live }: { state?: string | null; live?: boolean }) {
+  const { cls, text } = statusOf(state, live);
+  return <span className={`badge b-${cls}`}>{cls === "livedraft" ? "Live · draft" : text.split(",")[0]}</span>;
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Chat
+// ------------------------------------------------------------------------------------------------------------------
+
+function Start({ prompts, siteName, onPrompt, onSend }: { prompts: Prompt[]; siteName: string; onPrompt: (p: Prompt) => void; onSend: (t: string) => void }) {
+  const starters = prompts.filter((p) => p.starter);
+  const others = prompts.filter((p) => !p.starter).slice(0, 8);
+  return (
+    <div className="scrolly start">
+      <h3>What do you want to work on?</h3>
+      <p className="muted">Describe it in your own words. LiteCMS works out where it lives.</p>
+      <div className="cards">
+        {starters.map((p) => (
+          <button key={p.id} className="card-btn" onClick={() => onPrompt(p)}><b>{p.title}</b><span>{firstLine(p.body.replace(/\{site\}/g, siteName).replace(/\{[a-z_]+\}/g, "…"))}</span></button>
+        ))}
+        {starters.length === 0 && <button className="card-btn" onClick={() => onSend("Create a new page")}><b>Create a page</b><span>New URL, title and description</span></button>}
+      </div>
+      {others.length > 0 && (
+        <>
+          <div className="grp flush">Common prompts</div>
+          <div className="qr">{others.map((p) => <button key={p.id} className="chip" onClick={() => onPrompt(p)}>{p.title}</button>)}</div>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -262,33 +524,26 @@ function Chat({ items, busy, onConfirm, onSend }: { items: ChatItem[]; busy: boo
   const end = useRef<HTMLDivElement>(null);
   // Braces matter: scrollIntoView returns a Promise in current browsers, and an effect's return value is its cleanup.
   useEffect(() => { void end.current?.scrollIntoView({ behavior: "smooth" }); }, [items]);
-  if (items.length === 0)
-    return (
-      <div className="chat empty">
-        <h2>What do you want to work on?</h2>
-        <p className="muted">Pick a starter on the left, resume something from your work list, or just describe it below.</p>
-      </div>
-    );
   return (
-    <div className="chat">
+    <div className="scrolly msgs">
       {items.map((i, n) => {
         switch (i.kind) {
-          case "user": return <div key={n} className="msg user">{i.text}</div>;
-          case "assistant": return <div key={n} className="msg assistant">{i.text}</div>;
+          case "user": return <div key={n} className="m me">{i.text}</div>;
+          case "assistant": return <div key={n} className="m ai">{i.text}</div>;
           case "info": return <div key={n} className={`info ${i.tone ?? ""}`}>{i.text}</div>;
           case "step_up": return (
             <div key={n} className="confirm">
               <div><strong>Confirm it's you</strong> to {i.action.replace(/_/g, " ")}: publishing and admin changes need a passkey or authenticator check from the last 15 minutes.</div>
-              <div className="row">
-                <a className="button" href={`${i.url}?return=/step-up/done`} target="_blank" rel="noopener">Confirm in LiteCMS</a>
-                <button className="ghost" onClick={() => onSend("Done, I confirmed it's me. Please try again.")}>I've confirmed, retry</button>
+              <div className="actions">
+                <a className="btn pri" href={`${i.url}?return=/step-up/done`} target="_blank" rel="noopener">Confirm in LiteCMS</a>
+                <button className="btn ghost" onClick={() => onSend("Done, I confirmed it's me. Please try again.")}>I've confirmed, retry</button>
               </div>
             </div>
           );
           case "tool":
             return (
               <div key={n} className={`tool ${i.status}`} title={i.result}>
-                <span className="dot" /> {i.summary}{i.result && i.status !== "running" ? <span className="muted"> — {i.result}</span> : null}
+                <span className="dot" /> <span>{i.summary}{i.result && i.status !== "running" ? <span className="muted"> — {i.result}</span> : null}</span>
               </div>
             );
           case "confirm":
@@ -298,8 +553,8 @@ function Chat({ items, busy, onConfirm, onSend }: { items: ChatItem[]; busy: boo
                 <details><summary className="small muted">Details</summary><pre>{JSON.stringify(i.args, null, 2)}</pre></details>
                 {i.state === "open" ? (
                   <div className="actions">
-                    <button onClick={() => onConfirm(i.id, true)}>{i.tool.startsWith("approve") || i.tool === "publish" ? "Yes, do it" : "Confirm"}</button>
-                    <button className="ghost" onClick={() => onConfirm(i.id, false)}>Decline</button>
+                    <button className="btn pri" onClick={() => onConfirm(i.id, true)}>{i.tool.startsWith("approve") || i.tool === "publish" ? "Yes, do it" : "Confirm"}</button>
+                    <button className="btn ghost" onClick={() => onConfirm(i.id, false)}>Decline</button>
                   </div>
                 ) : <div className="small muted">{i.state === "allowed" ? "Confirmed" : "Declined"}</div>}
               </div>
@@ -312,90 +567,230 @@ function Chat({ items, busy, onConfirm, onSend }: { items: ChatItem[]; busy: boo
   );
 }
 
-function Composer({ busy, hasTask, onSend, onNew, onStop }: { busy: boolean; hasTask: boolean; onSend: (t: string) => void; onNew: () => void; onStop: () => void }) {
+function Composer({ busy, hasTask, pointers, onSend, onDrop }: {
+  busy: boolean; hasTask: boolean; pointers: Pointer[]; onSend: (t: string) => void; onDrop: (key: string) => void;
+}) {
   const [text, setText] = useState("");
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!text.trim()) return;
+    if (!text.trim() || busy) return;
     onSend(text.trim());
     setText("");
   };
   return (
-    <form className="composer" onSubmit={submit}>
-      <textarea value={text} placeholder={hasTask ? "Reply…" : "Describe what you need, e.g. “Add a customer story to /about”"}
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(e); } }} rows={2} />
-      <div className="composer-actions">
-        {busy ? <button type="button" className="ghost" onClick={onStop}>Stop</button> : <button disabled={!text.trim()}>Send</button>}
-        {hasTask && <button type="button" className="ghost" onClick={onNew}>New task</button>}
-      </div>
-    </form>
-  );
-}
-
-function SidePanel({ panel }: { panel: Panel }) {
-  const [tab, setTab] = useState<"preview" | "changes" | "checks">("preview");
-  const checks = panel.checks;
-  return (
-    <aside className="right">
-      <nav className="tabs">
-        <button className={tab === "preview" ? "on" : ""} onClick={() => setTab("preview")}>Preview</button>
-        <button className={tab === "changes" ? "on" : ""} onClick={() => setTab("changes")}>Changes{panel.changes?.diff?.length ? ` (${panel.changes.diff.length})` : ""}</button>
-        <button className={tab === "checks" ? "on" : ""} onClick={() => setTab("checks")}>
-          Checks{checks ? ` (${checks.errors}/${checks.warnings})` : ""}
-        </button>
-      </nav>
-      {tab === "preview" && <Preview data={panel.preview} />}
-      {tab === "changes" && <Changes data={panel.changes} />}
-      {tab === "checks" && <Checks data={checks} />}
-    </aside>
-  );
-}
-
-function Preview({ data }: { data: any }) {
-  const [channel, setChannel] = useState("web");
-  const [device, setDevice] = useState<"desktop" | "mobile">("desktop");
-  const [shot, setShot] = useState<string | null>(null);
-  const [shotError, setShotError] = useState("");
-  if (!data) return <p className="muted pad">Previews appear here after the AI creates or changes something.</p>;
-  const channels: any[] = data.channels ?? [];
-  const current = channels.find((c) => c.channel === channel) ?? channels[0] ?? { url: data.url, builtIn: true, channel: "web" };
-  const capture = async () => {
-    setShotError("");
-    setShot(null);
-    const res = await fetch(`/api/screenshot?width=${device === "mobile" ? 390 : 1280}&url=${encodeURIComponent(current.url)}`);
-    if (res.ok) setShot(URL.createObjectURL(await res.blob()));
-    else setShotError((await res.json().catch(() => ({}))).error ?? "Screenshot failed");
-  };
-  return (
-    <div className="preview">
-      <div className="toolbar">
-        {channels.length > 1 && (
-          <select value={current.channel} onChange={(e) => { setChannel(e.target.value); setShot(null); }}>
-            {channels.map((c) => <option key={c.channel} value={c.channel}>{c.name}</option>)}
-          </select>
-        )}
-        <button className={device === "desktop" ? "on" : "ghost"} onClick={() => setDevice("desktop")}>Desktop</button>
-        <button className={device === "mobile" ? "on" : "ghost"} onClick={() => setDevice("mobile")}>Mobile</button>
-        <button className="ghost" onClick={capture} disabled={!current.builtIn}>Screenshot</button>
-        <a href={current.url} target="_blank" rel="noreferrer">Open ↗</a>
-      </div>
-      {shotError && <div className="error small">{shotError}</div>}
-      {shot ? <img className="shot" src={shot} alt="Preview screenshot" /> : (
-        <div className={`frame ${device}`}><iframe title="Preview" src={current.url} sandbox="allow-same-origin allow-popups" /></div>
+    <div className="comp">
+      {pointers.length > 0 && (
+        <div className="ctx">
+          {pointers.map((p) => <button key={p.key} className="chip ctx-chip" title="Remove from context" onClick={() => onDrop(p.key)}>{p.label} ×</button>)}
+        </div>
       )}
-      <p className="small muted">Signed link, valid 30 minutes · noindex.</p>
+      <form className="row" onSubmit={submit}>
+        <textarea value={text} aria-label="Message"
+          placeholder={pointers.some((p) => p.key.startsWith("block:")) ? "What should change in this block?" : hasTask ? "Reply…" : "Ask LiteCMS to create or change something…"}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(e); } }} rows={2} />
+        <button className="btn pri" disabled={!text.trim() || busy}>Send</button>
+      </form>
+      <div className="hint">Click a block in the preview to point at it. Enter to send, Shift+Enter for a new line.</div>
     </div>
   );
 }
 
-function Changes({ data }: { data: any }) {
-  if (!data?.diff?.length) return <p className="muted pad">Field-level changes appear here.</p>;
+// ------------------------------------------------------------------------------------------------------------------
+// Canvas: proof. Preview (pickable), blocks, changes, checks, JSON, history, and one-click actions.
+// ------------------------------------------------------------------------------------------------------------------
+
+type CanvasTab = "preview" | "blocks" | "changes" | "checks" | "json" | "history";
+
+function Canvas({ visible, detail, error, openItem, roles, taskChanges, pointers, onPoint, onAct, onReload }: {
+  visible: boolean; detail: ItemDetail | null; error: string; openItem: string | null; roles: string[];
+  taskChanges: { summary?: string; diff: DiffEntry[] } | null; pointers: Pointer[];
+  onPoint: (p: Pointer) => void; onAct: (action: string, body: Record<string, unknown>, done: string) => Promise<boolean>; onReload: () => void;
+}) {
+  const [tab, setTab] = useState<CanvasTab>("preview");
+  const [diff, setDiff] = useState<DiffEntry[] | null>(null);
+  const item = detail?.item;
+  const latest = detail?.latest;
+  const live = detail?.live;
+  const checks = detail?.checks;
+
+  useEffect(() => { setDiff(null); }, [latest?.id, live?.id]);
+  useEffect(() => {
+    if (tab !== "changes" || diff || !latest || !live || latest.id === live.id) return;
+    api<any>(`/api/diff?from=${live.id}&to=${latest.id}`).then((d) => setDiff(d?.diff ?? d?.changes ?? (Array.isArray(d) ? d : []))).catch(() => setDiff([]));
+  }, [tab, diff, latest, live]);
+
+  const pointBlock = useCallback((blockId: string | null, include: string | null, text: string) => {
+    if (!detail) return;
+    const found = blockId ? findBlock(detail.fields, blockId) : null;
+    if (found) onPoint(blockPointer(detail, found.zone, found.index, found.block, text));
+    else if (include) onPoint({ key: `block:${include}`, label: `Shared item ${include}`, brief: `The shared item ${include}, included on ${detail.item.url ?? detail.item.path}. Changing it changes every page that uses it; ask before editing it in place.` });
+  }, [detail, onPoint]);
+
+  if (!openItem) return (
+    <section className={`pane canvas ${visible ? "show" : ""}`}>
+      <div className="ph"><div><h2>Nothing open</h2><div className="meta">Pick something in the navigator, or ask in chat</div></div></div>
+      <div className="empty">The canvas shows proof: a live preview of the draft, its zones and blocks, what changed, the checks and the history.</div>
+    </section>
+  );
+
+  const changes = taskChanges?.diff?.length ? taskChanges.diff : diff;
+  const isAuthor = roles.includes("author") || roles.includes("admin");
+  const isApprover = roles.includes("approver") || roles.includes("admin");
+  const state = latest?.state ?? "";
+  const selectedBlock = pointers.find((p) => p.key.startsWith("block:"))?.key.slice(6);
+
+  return (
+    <section className={`pane canvas ${visible ? "show" : ""}`}>
+      <div className="ph">
+        <div className="grow">
+          <h2>{item ? item.name : "Loading…"}</h2>
+          {item && <div className="meta">{item.url ?? item.path}{latest ? ` · v${latest.versionNo}` : ""}{live && latest && live.id !== latest.id ? ` (live v${live.versionNo})` : ""}{item.schema ? ` · ${item.schema}` : ""}</div>}
+        </div>
+        {item && <Badge state={state} live={!!live} />}
+      </div>
+      <nav className="ctabs" role="tablist">
+        {(["preview", "blocks", "changes", "checks", "json", "history"] as CanvasTab[]).map((t) => (
+          <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
+            {{ preview: "Preview", blocks: "Zones and blocks", changes: "Changes", checks: "Checks", json: "JSON", history: "History" }[t]}
+            {t === "checks" && checks ? <em className={checks.errors ? "cnt err" : checks.warnings ? "cnt warn" : "cnt"}>{checks.errors || checks.warnings || "✓"}</em> : null}
+            {t === "changes" && changes?.length ? <em className="cnt">{changes.length}</em> : null}
+          </button>
+        ))}
+      </nav>
+      <div className="scrolly canvas-body">
+        {error && <p className="pad error">{error} <button className="btn ghost" onClick={onReload}>Retry</button></p>}
+        {!detail && !error && <p className="pad muted">Loading…</p>}
+        {detail && tab === "preview" && <PickablePreview detail={detail} selected={selectedBlock} onPick={pointBlock} onReload={onReload} />}
+        {detail && tab === "blocks" && <Blocks detail={detail} selected={selectedBlock} onPick={(z, i, b) => onPoint(blockPointer(detail, z, i, b, ""))} />}
+        {detail && tab === "changes" && (
+          !live ? <p className="pad muted">Not live yet, so everything is new. The JSON tab shows the full draft.</p>
+          : latest?.id === live.id && !taskChanges ? <p className="pad muted">The latest version is the live one. Nothing pending.</p>
+          : <Changes data={changes ? { summary: taskChanges?.summary ?? `v${live.versionNo} (live) → v${latest?.versionNo}`, diff: changes } : null} />
+        )}
+        {detail && tab === "checks" && <ChecksView data={checks ?? null} />}
+        {detail && tab === "json" && <CopyBlock text={JSON.stringify({ fields: detail.fields, meta: detail.meta }, null, 2)} />}
+        {detail && tab === "history" && (
+          <ul className="hist">
+            {detail.versions.map((v) => {
+              const isLive = v.id === live?.id;
+              const canRestore = isApprover && !isLive && (v.state === "archived" || v.state === "published");
+              return (
+                <li key={v.id}>
+                  <span className="grow">v{v.versionNo} {isLive && <span className="badge b-live">Live</span>} {v.id === latest?.id && !isLive && <Badge state={v.state} />}
+                    <small>{v.state.replace(/_/g, " ")} · {v.createdBy} · {new Date(v.updatedAt).toLocaleString()}{v.submitNote ? ` · “${v.submitNote}”` : ""}</small>
+                  </span>
+                  {canRestore && <ConfirmButton label="Make live again" confirm={`Make v${v.versionNo} live again?`}
+                    onYes={() => onAct("rollback", { item: item!.id, toVersion: v.id }, `Rolled back to v${v.versionNo}.`)} />}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+      {item && (
+        <div className="acts">
+          {isAuthor && (state === "draft" || state === "rejected") && (
+            <ConfirmButton primary label="Submit for review" confirm={`Submit v${latest?.versionNo} for review?`}
+              onYes={() => onAct("submit", { item: item.id }, "Submitted for review. AI agents check it first.")} />
+          )}
+          {isAuthor && state === "pending_approval" && (
+            <ConfirmButton label="Withdraw" confirm="Pull it back to draft?" onYes={() => onAct("withdraw", { item: item.id }, "Withdrawn to draft.")} />
+          )}
+          {isApprover && !!live && (
+            <ConfirmButton danger label="Unpublish" confirm={`Take ${item.url ?? item.name} down?`} onYes={() => onAct("unpublish", { item: item.id }, "Unpublished.")} />
+          )}
+          {detail?.preview?.url && <a className="btn ghost" href={detail.preview.url} target="_blank" rel="noreferrer">Open preview ↗</a>}
+          <span className="sp" />
+          <span className="meta hide-sm">Buttons call LiteCMS directly · no tokens</span>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function PickablePreview({ detail, selected, onPick, onReload }: {
+  detail: ItemDetail; selected?: string; onPick: (block: string | null, include: string | null, text: string) => void; onReload: () => void;
+}) {
+  const [device, setDevice] = useState<"desktop" | "mobile">("desktop");
+  const frame = useRef<HTMLIFrameElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const [scale, setScale] = useState(0.5);
+  const preview = detail.preview;
+  const expired = preview?.expiresAt ? new Date(preview.expiresAt).getTime() < Date.now() : false;
+
+  useEffect(() => {
+    const onMsg = (e: MessageEvent) => {
+      if (e.source !== frame.current?.contentWindow || e.data?.source !== "litecms-preview" || e.data?.kind !== "block") return;
+      onPick(typeof e.data.block === "string" ? e.data.block : null, typeof e.data.include === "string" ? e.data.include : null, String(e.data.text ?? ""));
+    };
+    addEventListener("message", onMsg);
+    return () => removeEventListener("message", onMsg);
+  }, [onPick]);
+
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setScale(Math.min(1, (el.clientWidth - 28) / (device === "mobile" ? 390 : 1280))));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [device]);
+
+  if (!preview?.url) return <p className="pad muted">No preview for this item (content items render inside the pages that use them).</p>;
+  const w = device === "mobile" ? 390 : 1280;
+  const src = preview.url + (preview.url.includes("?") ? "&" : "?") + "pick=1";
+  return (
+    <div className="preview">
+      <div className="toolbar">
+        <div className="seg sm">
+          <button className={device === "desktop" ? "on" : ""} onClick={() => setDevice("desktop")}>Desktop</button>
+          <button className={device === "mobile" ? "on" : ""} onClick={() => setDevice("mobile")}>Mobile</button>
+        </div>
+        <button className="btn ghost" onClick={onReload}>Refresh</button>
+        {selected && <span className="meta">Pointing at block {selected}</span>}
+        {expired && <span className="meta error">Link expired, refresh</span>}
+      </div>
+      <div className="stage" ref={box}>
+        <div className="frame" style={{ width: w * scale, height: 900 * scale }}>
+          {/* Scripts on (the picker), but an opaque origin: the preview can't reach Studio's cookies or DOM. */}
+          <iframe ref={frame} title="Preview" src={src} sandbox="allow-scripts allow-popups"
+            style={{ width: w, height: 900, transform: `scale(${scale})` }} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Blocks({ detail, selected, onPick }: { detail: ItemDetail; selected?: string; onPick: (zone: string, index: number, block: any) => void }) {
+  const zones = Object.entries((detail.fields?.zones ?? {}) as Record<string, any[]>);
+  if (zones.length === 0) return <p className="pad muted">This item has no zones. Its fields are in the JSON tab.</p>;
+  return (
+    <div className="pad">
+      {zones.map(([z, blocks]) => (
+        <div key={z} className="zone">
+          <h4>Zone: {z}</h4>
+          {(blocks ?? []).length === 0 && <p className="note">Empty</p>}
+          {(blocks ?? []).map((b, i) => (
+            <button key={b.id ?? i} className={selected === b.id ? "on" : ""} onClick={() => onPick(z, i, b)}>
+              <span><b>{b.type}</b> <span className="muted">{blockText(b)}</span></span>
+              <span className="meta">{b.ref ? "shared" : "inline"}</span>
+            </button>
+          ))}
+        </div>
+      ))}
+      <p className="meta">Click a block to point at it in chat.</p>
+    </div>
+  );
+}
+
+function Changes({ data }: { data: { summary?: string; diff: DiffEntry[] } | null }) {
+  if (!data) return <p className="pad muted">Loading changes…</p>;
+  if (!data.diff.length) return <p className="pad muted">No field changes.</p>;
   return (
     <div className="pad">
       {data.summary && <p><strong>{data.summary}</strong></p>}
       <ul className="diff">
-        {data.diff.map((d: any, i: number) => (
+        {data.diff.map((d, i) => (
           <li key={i} className={d.op}>
             <code>{d.path}</code> <span className="op">{d.op}</span>
             {d.before !== undefined && d.before !== null && <div className="before">{short(d.before)}</div>}
@@ -407,12 +802,12 @@ function Changes({ data }: { data: any }) {
   );
 }
 
-function Checks({ data }: { data: any }) {
-  if (!data) return <p className="muted pad">Check results (schema, links, SEO, accessibility, policy, duplicates) appear here.</p>;
+function ChecksView({ data }: { data: Checks | null }) {
+  if (!data) return <p className="pad muted">Check results (schema, links, SEO, accessibility, policy) appear here.</p>;
   if (!data.findings?.length) return <p className="pad ok">All checks pass.</p>;
   return (
     <ul className="checks pad">
-      {data.findings.map((f: any, i: number) => (
+      {data.findings.map((f, i) => (
         <li key={i} className={f.severity}>
           <span className="sev">{f.severity}</span> <strong>{f.check}</strong> {f.message}
           {f.path && <div className="small muted"><code>{f.path}</code></div>}
@@ -422,7 +817,141 @@ function Checks({ data }: { data: any }) {
   );
 }
 
-function Settings({ site, onClose }: { site: string; onClose: () => void }) {
+function CopyBlock({ text }: { text: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <div className="pad">
+      <button className="btn ghost" onClick={() => navigator.clipboard.writeText(text).then(() => { setDone(true); setTimeout(() => setDone(false), 1500); }, () => {})}>
+        {done ? "Copied" : "Copy"}
+      </button>
+      <pre className="json">{text}</pre>
+    </div>
+  );
+}
+
+/** Two-step button: the confirmation lives in the button, so there's no model round-trip and no modal. */
+function ConfirmButton({ label, confirm, onYes, primary, danger }: { label: string; confirm: string; onYes: () => Promise<boolean>; primary?: boolean; danger?: boolean }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  if (!asking) return <button className={`btn ${primary ? "pri" : danger ? "danger" : "ghost"}`} onClick={() => setAsking(true)}>{label}</button>;
+  return (
+    <span className="ask">
+      <span>{confirm}</span>
+      <button className={`btn ${danger ? "danger" : "pri"}`} disabled={busy} onClick={async () => { setBusy(true); await onYes(); setBusy(false); setAsking(false); }}>
+        {busy ? "Working…" : "Yes"}
+      </button>
+      <button className="btn ghost" disabled={busy} onClick={() => setAsking(false)}>Cancel</button>
+    </span>
+  );
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Approver: a review screen, not a conversation.
+// ------------------------------------------------------------------------------------------------------------------
+
+function Approver({ site, queue, onAct, onAskAi }: {
+  site: string; queue: any[]; onAct: (action: string, body: Record<string, unknown>, done: string) => Promise<boolean>; onAskAi: (item: string) => void;
+}) {
+  const [sel, setSel] = useState<string | null>(null);
+  const [review, setReview] = useState<any>(null);
+  const [err, setErr] = useState("");
+  const [note, setNote] = useState("");
+  const current = queue.find((q) => q.item.id === sel) ?? queue[0];
+
+  useEffect(() => {
+    setReview(null);
+    setErr("");
+    setNote("");
+    if (!current) return;
+    api(`/api/review?site=${encodeURIComponent(site)}&item=${encodeURIComponent(current.version.id)}`).then(setReview).catch((e) => setErr((e as Error).message));
+  }, [current?.version.id, site]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const byCheck = useMemo(() => {
+    const groups = new Map<string, { errors: number; warnings: number; info: number }>();
+    for (const f of (review?.findings ?? []) as Array<{ check: string; severity: string }>) {
+      const g = groups.get(f.check) ?? { errors: 0, warnings: 0, info: 0 };
+      if (f.severity === "error") g.errors++; else if (f.severity === "warning") g.warnings++; else g.info++;
+      groups.set(f.check, g);
+    }
+    return [...groups.entries()];
+  }, [review]);
+
+  return (
+    <div className="appr">
+      <section className="pane">
+        <div className="ph"><h2>Review queue</h2><span className="sp" /><span className="badge b-review">{queue.length} waiting</span></div>
+        <div className="scrolly">
+          {queue.length === 0 && <p className="note">Nothing waiting. AI agents approve routine changes; only what needs a person lands here.</p>}
+          {queue.map((q) => (
+            <button key={q.version.id} className={`node ${current?.version.id === q.version.id ? "on" : ""}`} onClick={() => setSel(q.item.id)}>
+              <span>{q.item.name}<span className="r">{q.item.url ?? q.item.path} · v{q.version.versionNo} · {q.submittedBy} · {Math.round(q.ageHours)}h</span></span>
+              <span className={`badge risk-${q.risk}`}>{q.risk}</span>
+            </button>
+          ))}
+        </div>
+      </section>
+      <section className="pane">
+        <div className="scrolly">
+          {!current ? <div className="empty">All caught up.</div> : (
+            <div className="rev">
+              <h3>{current.item.name}</h3>
+              <div className="meta">{current.item.url ?? current.item.path} · v{current.version.versionNo} · submitted by {current.submittedBy}
+                {current.usedOnLivePages ? ` · used on ${current.usedOnLivePages} live page(s)` : ""}</div>
+              {current.version.submitNote && <p className="quote">“{current.version.submitNote}”</p>}
+              {err && <p className="error">{err}</p>}
+              {!review && !err && <p className="muted">Loading the submission…</p>}
+              {review && (
+                <>
+                  <div className="scores">
+                    {byCheck.length === 0 && <div className="sc"><small>Checks</small><b>✓</b><small>All checks pass</small></div>}
+                    {byCheck.map(([check, g]) => (
+                      <div key={check} className={`sc ${g.errors ? "low" : ""}`}>
+                        <small>{check}</small>
+                        <b>{g.errors ? g.errors : g.warnings ? g.warnings : "✓"}</b>
+                        <small>{g.errors ? `${g.errors} error(s)` : g.warnings ? `${g.warnings} warning(s)` : "OK"}{g.errors && g.warnings ? `, ${g.warnings} warning(s)` : ""}</small>
+                      </div>
+                    ))}
+                  </div>
+                  {(review.findings ?? []).length > 0 && <details><summary>All findings</summary><ChecksView data={{ errors: 0, warnings: 0, findings: review.findings }} /></details>}
+                  <h4>Changes against live</h4>
+                  <Changes data={{ diff: review.changes ?? [] }} />
+                  {(review.affectedLivePages ?? []).length > 0 && (
+                    <>
+                      <h4>Live pages affected</h4>
+                      <ul className="plain">{review.affectedLivePages.map((p: any) => <li key={p.itemId}>{p.title} <span className="muted">{p.url}</span></li>)}</ul>
+                    </>
+                  )}
+                  {(review.comments ?? []).length > 0 && (
+                    <>
+                      <h4>Comments</h4>
+                      <ul className="plain">{review.comments.map((c: any, i: number) => <li key={c.id ?? i}>{c.body} <span className="muted">{c.author ?? c.createdBy ?? ""}</span></li>)}</ul>
+                    </>
+                  )}
+                  <textarea className="note-in" placeholder="Note to the author (required to request changes)" aria-label="Note to the author" value={note} onChange={(e) => setNote(e.target.value)} />
+                  <div className="acts flat">
+                    <ConfirmButton primary label="Approve and publish" confirm="Approve and publish now?"
+                      onYes={() => onAct("approve", { version: current.version.id, comment: note, publishNow: true }, "Approved and published.")} />
+                    {note.trim()
+                      ? <ConfirmButton label="Request changes" confirm="Send it back with your note?" onYes={() => onAct("reject", { version: current.version.id, reason: note }, "Sent back to the author.")} />
+                      : <button className="btn ghost" disabled title="Write a note first">Request changes</button>}
+                    {review.previewUrl && <a className="btn ghost" href={review.previewUrl} target="_blank" rel="noreferrer">Open preview ↗</a>}
+                    <button className="btn ghost" onClick={() => onAskAi(current.item.id)}>Ask AI about it</button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Settings and prompt placeholders (unchanged behaviour)
+// ------------------------------------------------------------------------------------------------------------------
+
+function Settings({ site, email, onSignOut, onClose }: { site: string; email: string; onSignOut: () => void; onClose: () => void }) {
   const [s, setS] = useState<any>(null);
   const [mine, setMine] = useState("");
   const [siteKey, setSiteKey] = useState("");
@@ -444,23 +973,23 @@ function Settings({ site, onClose }: { site: string; onClose: () => void }) {
             <p className="small muted">{s.user.set ? `Set (${s.user.hint}). Used instead of the site key.` : "Not set; tasks use the site key."}</p>
             <div className="row">
               <input type="password" placeholder="sk-ant-…" value={mine} onChange={(e) => setMine(e.target.value)} />
-              <button onClick={() => save("/api/settings/my-key", { apiKey: mine })} disabled={!mine}>Save</button>
-              {s.user.set && <button className="ghost" onClick={() => save("/api/settings/my-key", { apiKey: "" })}>Remove</button>}
+              <button className="btn pri" onClick={() => save("/api/settings/my-key", { apiKey: mine })} disabled={!mine}>Save</button>
+              {s.user.set && <button className="btn ghost" onClick={() => save("/api/settings/my-key", { apiKey: "" })}>Remove</button>}
             </div>
             <h3>Site key for “{site}”</h3>
             <p className="small muted">{s.site.set ? `Set by ${s.site.setBy} (${s.site.hint}).` : "Not set."}</p>
             {s.canSetSiteKey ? (
               <div className="row">
                 <input type="password" placeholder="sk-ant-…" value={siteKey} onChange={(e) => setSiteKey(e.target.value)} />
-                <button onClick={() => save("/api/settings/site-key", { site, apiKey: siteKey })} disabled={!siteKey}>Save</button>
-                {s.site.set && <button className="ghost" onClick={() => save("/api/settings/site-key", { site, apiKey: "" })}>Remove</button>}
+                <button className="btn pri" onClick={() => save("/api/settings/site-key", { site, apiKey: siteKey })} disabled={!siteKey}>Save</button>
+                {s.site.set && <button className="btn ghost" onClick={() => save("/api/settings/site-key", { site, apiKey: "" })}>Remove</button>}
               </div>
             ) : <p className="small muted">Only a site Admin can set it.</p>}
             <p className="small muted">Model {s.model} · up to {s.maxTurns} turns and ${s.taskBudgetUsd} per task. {s.note}</p>
             {msg && <p className="small">{msg}</p>}
           </>
         )}
-        <div className="actions"><button className="ghost" onClick={onClose}>Close</button></div>
+        <div className="actions"><button className="btn ghost" onClick={onClose}>Close</button><span className="sp" /><span className="meta">{email}</span><button className="btn ghost" onClick={onSignOut}>Sign out</button></div>
       </div>
     </div>
   );
@@ -478,13 +1007,79 @@ function PlaceholderForm({ prompt, onSubmit, onCancel }: { prompt: Prompt; onSub
             <input value={values[f] ?? ""} onChange={(e) => setValues({ ...values, [f]: e.target.value })} required />
           </label>
         ))}
-        <div className="actions"><button>Start</button><button type="button" className="ghost" onClick={onCancel}>Cancel</button></div>
+        <div className="actions"><button className="btn pri">Start</button><button type="button" className="btn ghost" onClick={onCancel}>Cancel</button></div>
       </form>
     </div>
   );
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Helpers
+// ------------------------------------------------------------------------------------------------------------------
+
+const CONTEXT_START = "[Studio context]";
+const CONTEXT_END = "[/Studio context]";
+
+function withContext(text: string, pointers: Pointer[]): string {
+  if (pointers.length === 0) return text;
+  return `${contextOnly(pointers)}\n\n${text}`;
+}
+
+function contextOnly(pointers: Pointer[]): string {
+  if (pointers.length === 0) return "";
+  return [CONTEXT_START, "The author is looking at this in Studio's canvas; \"this\" refers to it.", ...pointers.map((p) => `- ${p.brief}`), CONTEXT_END].join("\n");
+}
+
+function stripContext(text: string): string {
+  const end = text.indexOf(CONTEXT_END);
+  return text.startsWith(CONTEXT_START) && end >= 0 ? text.slice(end + CONTEXT_END.length).trim() || "(pointed at the canvas)" : text;
+}
+
+function label(i: ItemSummary) { return i.url ? `${i.name} (${i.url})` : i.name; }
+
+function itemPointer(id: string, name: string, d?: ItemDetail): Pointer {
+  const brief = d
+    ? `${d.item.kind} "${d.item.name}" ${d.item.url ?? d.item.path} (id ${d.item.id}, schema ${d.item.schema ?? "?"}), latest v${d.latest?.versionNo ?? "?"} ${d.latest?.state ?? ""}${d.live ? `, live v${d.live.versionNo}` : ", not live"}.`
+    : `Item ${id}.`;
+  return { key: `item:${id}`, label: name, brief };
+}
+
+function blockPointer(d: ItemDetail, zone: string, index: number, block: any, text: string): Pointer {
+  const shown = text || blockText(block);
+  return {
+    key: `block:${block.id ?? `${zone}.${index}`}`,
+    label: `${zone} › ${block.type ?? "block"}${shown ? `: ${shown.slice(0, 28)}${shown.length > 28 ? "…" : ""}` : ""}`,
+    brief: `Block ${block.id ?? "(no id)"} of type ${block.type} at $.zones.${zone}[${index}] on ${d.item.url ?? d.item.path}`
+      + (block.ref ? `, a reference to shared item ${block.ref} (changing the shared item changes every page using it; ask whether to change it everywhere or detach a copy).` : ", inline.")
+      + (shown ? ` It currently shows: "${shown}".` : ""),
+  };
+}
+
+function findBlock(fields: Record<string, any> | null | undefined, id: string) {
+  for (const [zone, list] of Object.entries((fields?.zones ?? {}) as Record<string, any[]>))
+    for (let i = 0; i < (list ?? []).length; i++) if (list[i]?.id === id) return { zone, index: i, block: list[i] };
+  return null;
+}
+
+function blockText(b: any): string {
+  const d = b?.inline ?? {};
+  for (const k of ["title", "headline", "heading", "text", "body", "label", "name"]) if (typeof d[k] === "string" && d[k].trim()) return stripHtml(d[k]).slice(0, 80);
+  return b?.ref ? String(b.ref) : "";
+}
+
+const stripHtml = (s: string) => s.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+const firstLine = (s: string) => { const l = s.split("\n")[0]; return l.length > 70 ? l.slice(0, 67) + "…" : l; };
+
+function doneMessage(subtype: string) {
+  if (subtype === "error_max_turns") return "Stopped: this task reached its turn limit. Start a new task to continue (your drafts are saved).";
+  if (subtype === "error_max_budget_usd") return "Stopped: this task reached its budget cap. Start a new task to continue (your drafts are saved).";
+  return "The task stopped because of an error.";
 }
 
 function short(v: unknown): string {
   const s = typeof v === "string" ? v : JSON.stringify(v);
   return s.length > 240 ? s.slice(0, 237) + "…" : s;
 }
+
+function readStore(k: string): string | null { try { return localStorage.getItem(k); } catch { return null; } }
+function writeStore(k: string, v: string) { try { localStorage.setItem(k, v); } catch { /* storage may be unavailable */ } }

@@ -1,0 +1,184 @@
+// Navigator: read-only. Three views (pages, content, my work), one line per item, a status dot instead of a badge.
+// Clicking opens the item in the canvas and points at it in chat.
+// ------------------------------------------------------------------------------------------------------------------
+
+type NavView = "pages" | "content" | "mine";
+
+function Navigator({ site, work, tick, openItem, openPath, visible, collapsed, onCollapse, onOpen }: {
+  site: string; work: any; tick: number; openItem: string | null; openPath: string | null; visible: boolean;
+  collapsed: boolean; onCollapse: (c: boolean) => void; onOpen: (id: string, name: string) => void;
+}) {
+  const [view, setView] = useState<NavView>(() => (readStore("studio.nav") as NavView) || "pages");
+  const [q, setQ] = useState("");
+  const [hits, setHits] = useState<any[] | null>(null);
+  const [roots, setRoots] = useState<Record<string, TreeNode | null>>({});
+  const [rootError, setRootError] = useState("");
+
+  useEffect(() => { writeStore("studio.nav", view); }, [view]);
+  useEffect(() => {
+    if (!site) return;
+    setRootError("");
+    Promise.all(["/web", "/data"].map((p) => api<TreeNode>(`/api/tree?site=${encodeURIComponent(site)}&path=${p}&depth=2`).catch(() => null)))
+      .then(([web, data]) => { setRoots({ web, data }); if (!web && !data) setRootError("Couldn't load the content tree."); });
+  }, [site, tick]);
+  useEffect(() => {
+    if (!q.trim()) { setHits(null); return; }
+    const t = setTimeout(() => {
+      api<any[]>(`/api/search?site=${encodeURIComponent(site)}&q=${encodeURIComponent(q)}`).then(setHits).catch(() => setHits([]));
+    }, 250);
+    return () => clearTimeout(t);
+  }, [q, site]);
+  // Opening something from chat or search switches to the tab it lives in.
+  useEffect(() => {
+    if (!openPath || view === "mine") return;
+    if (openPath.startsWith("/data") && view !== "content") setView("content");
+    else if (openPath.startsWith("/web") && view !== "pages") setView("pages");
+  }, [openPath]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const mine: Array<[string, string, any[]]> = [
+    ["Returned", "returned", work?.work?.rejected ?? []],
+    ["In review", "review", work?.work?.pending ?? []],
+    ["Drafts", "draft", work?.work?.drafts ?? []],
+  ];
+  const mineCount = mine.reduce((n, [, , l]) => n + l.length, 0);
+  const returned = mine[0][2].length;
+
+  if (collapsed) return (
+    <section className={`pane nav-pane rail ${visible ? "show" : ""}`}>
+      <button className="rail-btn" aria-label="Show navigator" title="Show navigator" onClick={() => onCollapse(false)}>»</button>
+      {mineCount > 0 && <button className="rail-btn" title={`My work: ${mineCount}`} onClick={() => { setView("mine"); onCollapse(false); }}>
+        <span className={`cnt ${returned ? "err" : ""}`}>{mineCount}</span></button>}
+    </section>
+  );
+
+  return (
+    <section className={`pane nav-pane ${visible ? "show" : ""}`}>
+      <div className="nav-head">
+        <div className="tabs3" role="tablist" aria-label="Navigator view">
+          {(["pages", "content", "mine"] as NavView[]).map((v) => (
+            <button key={v} role="tab" aria-selected={view === v} className={view === v ? "on" : ""} onClick={() => { setView(v); setQ(""); }}>
+              {{ pages: "Pages", content: "Content", mine: "Mine" }[v]}
+              {v === "mine" && mineCount > 0 && <em className={`cnt ${returned ? "err" : ""}`}>{mineCount}</em>}
+            </button>
+          ))}
+        </div>
+        <button className="icon-btn hide-sm" aria-label="Hide navigator" title="Hide navigator" onClick={() => onCollapse(true)}>«</button>
+      </div>
+      <div className="search">
+        <input type="search" placeholder={view === "content" ? "Search content" : view === "mine" ? "Search everything" : "Search pages"} aria-label="Search"
+          value={q} onChange={(e) => setQ(e.target.value)} />
+      </div>
+      <div className="scrolly tree">
+        {hits ? (
+          <>
+            {hits.length === 0 && <p className="note">No matches.</p>}
+            {hits.map((h) => (
+              <Row key={h.itemId + h.jsonPath} name={h.title} sub={h.url ?? h.path} state={h.state} title={h.snippet}
+                on={openItem === h.itemId} onClick={() => onOpen(h.itemId, h.title)} />
+            ))}
+          </>
+        ) : view === "mine" ? (
+          <>
+            {mineCount === 0 && <p className="note">Nothing in progress. Drafts, submissions and anything sent back to you show up here.</p>}
+            {mine.map(([g, cls, list]) => list.length > 0 && (
+              <div key={g}>
+                <div className={`grp g-${cls}`}>{g} <span className="muted">{list.length}</span></div>
+                {list.map((w: any) => (
+                  <Row key={w.version.id} name={w.item.name} sub={w.item.url ?? w.item.path} stateClass={cls}
+                    note={w.comments?.length ? `${w.comments.length} comment${w.comments.length > 1 ? "s" : ""}` : undefined}
+                    on={openItem === w.item.id} onClick={() => onOpen(w.item.id, w.item.name)} />
+                ))}
+              </div>
+            ))}
+          </>
+        ) : (
+          <>
+            {rootError && <p className="note error">{rootError}</p>}
+            {view === "pages" && roots.web && <Branch site={site} node={roots.web} depth={-1} openItem={openItem} openPath={openPath} onOpen={onOpen} />}
+            {view === "content" && roots.data && <Branch site={site} node={roots.data} depth={-1} openItem={openItem} openPath={openPath} onOpen={onOpen} />}
+            {view === "pages" && roots.web?.childCount === 0 && <p className="note">No pages yet. Ask in chat to create one.</p>}
+          </>
+        )}
+      </div>
+      <div className="legend" aria-hidden="true">
+        <span><i className="sdot s-live" />Live</span><span><i className="sdot s-livedraft" />Live, edited</span>
+        <span><i className="sdot s-draft" />Draft</span><span><i className="sdot s-review" />Review</span><span><i className="sdot s-returned" />Returned</span>
+      </div>
+    </section>
+  );
+}
+
+/** The tree. depth -1 is the invisible root; nodes open by default down to the item that's open in the canvas. */
+function Branch({ site, node, depth, openItem, openPath, onOpen }: {
+  site: string; node: TreeNode; depth: number; openItem: string | null; openPath: string | null; onOpen: (id: string, name: string) => void;
+}) {
+  const [kids, setKids] = useState<TreeNode[] | null>(node.children ?? null);
+  const onPath = !!openPath && openPath.startsWith(node.item.path + "/");
+  const [expanded, setExpanded] = useState(depth < 0 || onPath);
+  useEffect(() => { setKids(node.children ?? null); }, [node]);
+  useEffect(() => { if (onPath) setExpanded(true); }, [onPath]);
+  useEffect(() => {
+    if (expanded && !kids && node.childCount > 0)
+      api<TreeNode>(`/api/tree?site=${encodeURIComponent(site)}&path=${encodeURIComponent(node.item.path)}&depth=1`)
+        .then((t) => setKids(t?.children ?? [])).catch(() => setKids([]));
+  }, [expanded, kids, node, site]);
+
+  const children = expanded && kids ? kids.filter((k) => !k.item.archived).map((k) => (
+    <Branch key={k.item.id} site={site} node={k} depth={depth + 1} openItem={openItem} openPath={openPath} onOpen={onOpen} />
+  )) : null;
+  if (depth < 0) return <>{children}</>;
+
+  const isFolder = node.item.kind === "section" || node.item.kind === "folder";
+  return (
+    <>
+      <Row depth={depth} name={node.item.name} sub={node.item.url ?? node.item.path}
+        state={isFolder ? undefined : node.item.latestState} live={!!node.item.liveVersionId} folder={isFolder}
+        count={isFolder ? node.childCount : undefined}
+        caret={node.childCount > 0 ? (expanded ? "open" : "closed") : undefined} onCaret={() => setExpanded(!expanded)}
+        on={openItem === node.item.id} onClick={() => (isFolder ? setExpanded(!expanded) : onOpen(node.item.id, node.item.name))} />
+      {children}
+    </>
+  );
+}
+
+/** One line: caret, status dot, name. The URL and status are in the tooltip; the canvas header shows them in full. */
+function Row({ name, sub, state, live, stateClass, note, title, folder, count, depth = 0, caret, onCaret, on, onClick }: {
+  name: string; sub?: string | null; state?: string | null; live?: boolean; stateClass?: string; note?: string; title?: string;
+  folder?: boolean; count?: number; depth?: number; caret?: "open" | "closed"; onCaret?: () => void; on: boolean; onClick: () => void;
+}) {
+  const st = stateClass ? { cls: stateClass, text: "" } : state !== undefined ? statusOf(state, live) : null;
+  const tip = [name, sub, st?.text, note, title].filter(Boolean).join(" · ");
+  return (
+    <div className={`trow ${on ? "on" : ""} ${folder ? "folder" : ""}`} style={{ paddingLeft: 6 + depth * 16 }}>
+      {caret
+        ? <button className="caret" aria-label={caret === "open" ? `Collapse ${name}` : `Expand ${name}`} aria-expanded={caret === "open"} onClick={onCaret}>
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d={caret === "open" ? "M1 3l4 4 4-4" : "M3 1l4 4-4 4"} fill="none" stroke="currentColor" strokeWidth="1.6" /></svg>
+          </button>
+        : <span className="caret" />}
+      <button className="tname" title={tip} onClick={onClick} aria-current={on ? "page" : undefined}>
+        {st && <i className={`sdot s-${st.cls}`} aria-label={st.text || undefined} />}
+        <span className="nm">{name}</span>
+        {note && <span className="nt">{note}</span>}
+        {count !== undefined && <span className="nt">{count}</span>}
+      </button>
+    </div>
+  );
+}
+
+function statusOf(state?: string | null, live?: boolean): { cls: string; text: string } {
+  switch (state) {
+    case "published": return { cls: "live", text: "Live" };
+    case "pending_approval": return { cls: "review", text: "In review" };
+    case "approved": return { cls: "review", text: "Approved" };
+    case "rejected": return { cls: "returned", text: "Returned" };
+    case "draft": return live ? { cls: "livedraft", text: "Live, with unpublished edits" } : { cls: "draft", text: "Draft, not live" };
+    default: return { cls: "draft", text: (state ?? "").replace(/_/g, " ") };
+  }
+}
+
+function Badge({ state, live }: { state?: string | null; live?: boolean }) {
+  const { cls, text } = statusOf(state, live);
+  return <span className={`badge b-${cls}`}>{cls === "livedraft" ? "Live · draft" : text.split(",")[0]}</span>;
+}
+
+// ------------------------------------------------------------------------------------------------------------------

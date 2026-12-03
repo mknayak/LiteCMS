@@ -162,14 +162,22 @@ app.MapLiteCmsAuth();
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }));
 
 // ---- Signed previews (noindex, 30-minute links from get_preview).
-app.MapGet("/preview/{versionId}", async (string versionId, long exp, string sig, CmsContext ctx, HttpResponse res, CancellationToken ct) =>
+// With ?pick=1 (Studio's canvas) the page gets a small script: hovering outlines a block, clicking posts its id to the parent frame
+// so the author can point at it in chat. Nothing is written; the published HTML never carries this script.
+app.MapGet("/preview/{versionId}", async (string versionId, long exp, string sig, int? pick, CmsContext ctx, HttpResponse res, CancellationToken ct) =>
 {
     if (!ctx.Preview.Verify(versionId, exp, sig, ctx.Clock.UtcNow)) return Results.Text("Preview link is invalid or expired. Ask for a new one with get_preview.", statusCode: 403);
     var render = await new GetPreview(ctx).RenderAsync(versionId, ct);
     if (render is null) return Results.NotFound();
     res.Headers["X-Robots-Tag"] = "noindex, nofollow";
     res.Headers.CacheControl = "no-store";
-    return Results.Content(render.Html, "text/html; charset=utf-8");
+    var html = render.Html;
+    if (pick == 1)
+    {
+        var at = html.LastIndexOf("</body>", StringComparison.OrdinalIgnoreCase);
+        html = at >= 0 ? html.Insert(at, PreviewPicker.Script) : html + PreviewPicker.Script;
+    }
+    return Results.Content(html, "text/html; charset=utf-8");
 });
 
 // Draft JSON for external channels' preview renderers (signed, so it is safe to allow any origin).
@@ -267,3 +275,20 @@ app.MapGet("/sites/{site}/{**path}", async (string site, string? path, Cancellat
 });
 
 app.Run();
+
+static class PreviewPicker
+{
+    public const string Script = """
+<style>[data-block],[data-include]{cursor:pointer}.lc-pick-hover{outline:2px dashed #e4002b!important;outline-offset:-2px}.lc-pick-on{outline:2px solid #e4002b!important;outline-offset:-2px}</style>
+<script>(function(){
+  var last=null;
+  function blk(e){return e.target&&e.target.closest?e.target.closest('[data-block],[data-include]'):null}
+  document.addEventListener('mouseover',function(e){var b=blk(e);if(last&&last!==b)last.classList.remove('lc-pick-hover');if(b){b.classList.add('lc-pick-hover');last=b}});
+  document.addEventListener('click',function(e){var b=blk(e);if(!b)return;e.preventDefault();e.stopPropagation();
+    document.querySelectorAll('.lc-pick-on').forEach(function(x){x.classList.remove('lc-pick-on')});b.classList.add('lc-pick-on');
+    var type=(b.className.match(/\blc-(?!block\b|pick)([a-z0-9_-]+)/)||[])[1]||'';
+    var text=(b.innerText||'').replace(/\s+/g,' ').trim().slice(0,80);
+    parent.postMessage({source:'litecms-preview',kind:'block',block:b.getAttribute('data-block'),include:b.getAttribute('data-include'),type:type,text:text},'*')},true);
+})();</script>
+""";
+}
