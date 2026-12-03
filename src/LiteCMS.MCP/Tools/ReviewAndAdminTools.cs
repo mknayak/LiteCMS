@@ -13,13 +13,16 @@ using ModelContextProtocol.Server;
 
 namespace LiteCMS.MCP.Tools;
 
-/// <summary>Approver profile. Nobody approves their own change, and the AI never approves without the approver's explicit call.</summary>
+/// <summary>
+/// Approver profile. Nobody approves their own change, and the AI client never approves without the approver's explicit call.
+/// (Auto-approval is the review agents' decision under the site's policy, recorded as the AI Agent, never an approver's tool call.)
+/// </summary>
 [McpServerToolType, ToolProfile(Role.Approver)]
 public sealed class ApproverTools(IHttpContextAccessor http, IStore store, CmsContext ctx) : ToolBase(http, store)
 {
     private const string DryRun = "Validate and show what would happen without changing anything.";
 
-    [McpServerTool(Name = "approval_queue", ReadOnly = true), Description("Pending (and approved-but-unpublished) submissions by site, age and risk.")]
+    [McpServerTool(Name = "approval_queue", ReadOnly = true), Description("Pending (and approved-but-unpublished) submissions by site, age and risk. With AI review on, these are only what the agents could not auto-approve; why_here says why (e.g. new URL, legal content, scorer unavailable) and agent_review has their findings.")]
     public Task<string> ApprovalQueue(string? site = null) => Read(c => new ApprovalQueue(ctx).ExecuteAsync(c, site));
 
     [McpServerTool(Name = "review_submission", ReadOnly = true), Description("What changed against the live version, check results (strict), live pages affected, comments and a preview link. Summarise this for the approver.")]
@@ -54,6 +57,14 @@ public sealed class ApproverTools(IHttpContextAccessor http, IStore store, CmsCo
     [McpServerTool(Name = "rollback"), Description("Makes an earlier published version live again (default: the previous one).")]
     public Task<string> Rollback(string item, [Description("Version id or 'v3'.")] string? to_version = null, string? site = null, [Description(DryRun)] bool dry_run = false, string? idempotency_key = null) =>
         Write("rollback", dry_run, idempotency_key, (c, o) => new Rollback(ctx).ExecuteAsync(c, new RollbackInput(item, to_version, site), o));
+
+    [McpServerTool(Name = "spot_checks", ReadOnly = true), Description("Auto-approved drafts picked at random for a person to confirm, recent auto-approvals, and how often people have disagreed with the agents.")]
+    public Task<string> SpotChecks(string site) => Read(c => new SpotChecks(ctx).ExecuteAsync(c, site));
+
+    [McpServerTool(Name = "spot_check"), Description("Records whether you agree with an auto-approval (verdict agree|disagree; disagree needs a note on what the agents missed). Doesn't change what's live: unpublish or roll back separately if needed.")]
+    public Task<string> SpotCheck([Description("Review run id from spot_checks.")] string review_id, string verdict, string? note = null,
+        [Description(DryRun)] bool dry_run = false, string? idempotency_key = null) =>
+        Write("spot_check", dry_run, idempotency_key, (c, o) => new RecordSpotCheck(ctx).ExecuteAsync(c, new SpotCheckInput(review_id, verdict, note), o));
 
     [McpServerTool(Name = "publish_status", ReadOnly = true), Description("Recent publish jobs for a site, or one job by id.")]
     public Task<string> PublishStatus(string site, string? job_id = null) => Read(c => new PublishStatus(ctx).ExecuteAsync(c, site, job_id));
@@ -109,6 +120,13 @@ public sealed class DeveloperTools(IHttpContextAccessor http, IStore store, CmsC
 [McpServerToolType, ToolProfile(Role.Admin)]
 public sealed class AdminTools(IHttpContextAccessor http, IStore store, CmsContext ctx) : ToolBase(http, store)
 {
+    [McpServerTool(Name = "get_review_policy", ReadOnly = true), Description("The AI review settings that apply to a site: on/off, thresholds per dimension, manual-approval list, spot-check rate, brand guide, policy sources, and whether a review model is configured.")]
+    public Task<string> GetReviewPolicy(string site) => Read(c => new GetReviewPolicy(ctx).ExecuteAsync(c, site));
+
+    [McpServerTool(Name = "set_review_policy"), Description("Changes a site's AI review settings (merge patch): { \"enabled\": true, \"thresholds\": { \"intent\": 90, \"brand\": 85, \"policy\": 85 }, \"manual_approval\": { \"new_url\": true, \"url_change\": true, \"schemas\": [\"LegalPage\"], \"paths\": [\"/legal\"] }, \"spot_check_rate\": 0.05, \"brand_guide\": \"...\", \"policy_sources\": [\"/data/...\"] }. Content on the manual-approval list always needs an Approver.")]
+    public Task<string> SetReviewPolicy(string site, [Description("Merge patch for the review settings.")] JsonElement patch, bool dry_run = false, string? idempotency_key = null) =>
+        Write("set_review_policy", dry_run, idempotency_key, (c, o) => new SetReviewPolicy(ctx).ExecuteAsync(c, new SetReviewPolicyInput(site, Obj(patch)!), o));
+
     [McpServerTool(Name = "manage_site"), Description("Creates a site (action=create; adds /web, /data and default Authors/Approvers/Developers/Admins groups) or updates one (action=update). settings is merged: { layout: { nav, footer }, theme: { accent }, policy: { banned_terms } }.")]
     public Task<string> ManageSite([Description("create or update")] string action, string key, string? name = null, string[]? domains = null, string[]? locales = null,
         string? default_locale = null, JsonElement? settings = null, bool dry_run = false, string? idempotency_key = null) =>

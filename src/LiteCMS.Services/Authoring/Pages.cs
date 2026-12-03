@@ -71,7 +71,7 @@ public sealed class ProposePage(CmsContext ctx)
 }
 
 public sealed record CreatePageInput(
-    string Site, string Url, string Title, string? Description, string Schema, JsonObject? Fields = null, string? Locale = null);
+    string Site, string Url, string Title, string? Description, string Schema, JsonObject? Fields = null, string? Locale = null, JsonObject? Brief = null);
 
 public sealed record CreatedItem(ItemSummary Item, VersionSummary Version, string PreviewUrl);
 
@@ -114,6 +114,7 @@ public sealed class CreatePage(CmsContext ctx)
         var version = new ItemVersion
         {
             ItemId = item.Id, SiteId = site.Id, VersionNo = 1, Locale = input.Locale ?? site.DefaultLocale, CreatedBy = caller.UserId,
+            Brief = input.Brief is null ? "{}" : Review.ContentBrief.Merge("{}", input.Brief).ToJson(),
         };
         var fields = input.Fields?.DeepClone() as JsonObject ?? new JsonObject();
         if (schema.Doc.Zones.Count > 0 && fields["zones"] is null) fields["zones"] = new JsonObject();

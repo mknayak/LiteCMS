@@ -42,6 +42,7 @@ public sealed class InMemoryStore : IStore
         public Dictionary<string, Channel> Channels = new();
         public Dictionary<string, List<ChannelComponent>> ChannelComponents = new();
         public List<CheckRun> CheckRuns = new();
+        public Dictionary<string, ReviewRun> Reviews = new();
         public Dictionary<string, PromptTemplate> Prompts = new();
         public Dictionary<string, Passkey> Passkeys = new();
         public Dictionary<string, Webhook> Webhooks = new();
@@ -79,6 +80,7 @@ public sealed class InMemoryStore : IStore
             Channels = Channels.ToDictionary(k => k.Key, v => v.Value.Clone()),
             ChannelComponents = ChannelComponents.ToDictionary(k => k.Key, v => v.Value.ToList()),
             CheckRuns = CheckRuns.ToList(),
+            Reviews = Reviews.ToDictionary(k => k.Key, v => v.Value.Clone()),
             Prompts = Prompts.ToDictionary(k => k.Key, v => v.Value.Clone()),
             Passkeys = Passkeys.ToDictionary(k => k.Key, v => v.Value.Clone()),
             Webhooks = Webhooks.ToDictionary(k => k.Key, v => v.Value.Clone()),
@@ -98,7 +100,7 @@ public sealed class InMemoryStore : IStore
     private sealed class Session(InMemoryStore store, Data d) : IStoreSession,
         ISiteRepository, ISchemaRepository, IItemRepository, IVersionRepository, IReferenceRepository, IRouteRepository,
         ICommentRepository, ISchemaRequestRepository, IIdentityRepository, IPublishRepository, IAuditRepository, IOutbox, IIdempotencyRepository,
-        IChannelRepository, ICheckRunRepository, IPromptRepository, IAuthRepository, IWebhookRepository
+        IChannelRepository, ICheckRunRepository, IPromptRepository, IAuthRepository, IWebhookRepository, IReviewRunRepository
     {
         private bool _disposed;
         public ISiteRepository Sites => this;
@@ -119,6 +121,7 @@ public sealed class InMemoryStore : IStore
         public IPromptRepository Prompts => this;
         public IAuthRepository Auth => this;
         public IWebhookRepository Webhooks => this;
+        public IReviewRunRepository Reviews => this;
 
         public Task CommitAsync(CancellationToken ct = default) { store.State = d.Clone(); return Task.CompletedTask; }
         public ValueTask DisposeAsync()
@@ -303,6 +306,25 @@ public sealed class InMemoryStore : IStore
         // Check runs
         public Task AddAsync(CheckRun r, CancellationToken ct) { d.CheckRuns.Add(r); return Task.CompletedTask; }
         public Task<CheckRun?> GetLatestAsync(string versionId, CancellationToken ct) => R(d.CheckRuns.Where(r => r.VersionId == versionId).LastOrDefault());
+
+        // Review runs
+        Task<bool> IReviewRunRepository.TryStartAsync(ReviewRun r, CancellationToken ct)
+        {
+            if (d.Reviews.Values.Any(x => x.VersionId == r.VersionId && x.ReviewHash == r.ReviewHash && x.Status == ReviewStatus.Running)) return Task.FromResult(false);
+            d.Reviews[r.Id] = r.Clone(); return Task.FromResult(true);
+        }
+        Task IReviewRunRepository.UpdateAsync(ReviewRun r, CancellationToken ct) { d.Reviews[r.Id] = r.Clone(); return Task.CompletedTask; }
+        Task<ReviewRun?> IReviewRunRepository.GetAsync(string id, CancellationToken ct) => R(d.Reviews.GetValueOrDefault(id)?.Clone());
+        Task<ReviewRun?> IReviewRunRepository.GetLatestAsync(string versionId, CancellationToken ct) =>
+            R(d.Reviews.Values.Where(r => r.VersionId == versionId).OrderByDescending(r => r.StartedAt).ThenByDescending(r => r.Id).FirstOrDefault()?.Clone());
+        Task<IReadOnlyList<ReviewRun>> IReviewRunRepository.ListByVersionAsync(string versionId, CancellationToken ct) =>
+            L(d.Reviews.Values.Where(r => r.VersionId == versionId).OrderByDescending(r => r.StartedAt).Select(r => r.Clone()));
+        Task<IReadOnlyList<ReviewRun>> IReviewRunRepository.QueryAsync(ReviewRunQuery q, CancellationToken ct) =>
+            L(d.Reviews.Values.Where(r => (q.SiteId is null || r.SiteId == q.SiteId) && (q.Outcome is null || r.Outcome == q.Outcome)
+                    && (q.SpotCheckOpen is null || (q.SpotCheckOpen.Value ? r.SpotCheck && r.SpotCheckVerdict is null : r.SpotCheck && r.SpotCheckVerdict is not null)))
+                .OrderByDescending(r => r.StartedAt).Take(q.Take).Select(r => r.Clone()));
+        Task<IReadOnlyList<ReviewRun>> IReviewRunRepository.ListStaleAsync(DateTimeOffset before, CancellationToken ct) =>
+            L(d.Reviews.Values.Where(r => r.Status == ReviewStatus.Running && r.StartedAt < before).Select(r => r.Clone()));
 
         // Prompts
         Task<IReadOnlyList<PromptTemplate>> IPromptRepository.ListAsync(string? siteId, CancellationToken ct) =>

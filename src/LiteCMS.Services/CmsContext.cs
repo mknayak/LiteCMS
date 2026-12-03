@@ -32,6 +32,16 @@ public sealed class CmsOptions
     /// <summary>Development: allow http webhooks to localhost.</summary>
     public bool AllowLocalWebhooks { get; set; }
     public string StepUpUrl => AuthoringBaseUrl.TrimEnd('/') + "/step-up";
+    /// <summary>Agent review applies to sites whose settings don't say (settings.review.enabled wins). Off by default.</summary>
+    public bool ReviewEnabledByDefault { get; set; }
+    /// <summary>A model call that takes longer fails closed: the draft goes to an Approver.</summary>
+    public TimeSpan ReviewModelTimeout { get; set; } = TimeSpan.FromSeconds(90);
+    /// <summary>A run still marked running after this long is treated as abandoned and retried.</summary>
+    public TimeSpan ReviewStaleAfter { get; set; } = TimeSpan.FromMinutes(10);
+    /// <summary>Wait this long after a failed run before trying again.</summary>
+    public TimeSpan ReviewRetryBackoff { get; set; } = TimeSpan.FromMinutes(2);
+    /// <summary>After this many failed runs of the same content, a person takes over.</summary>
+    public int ReviewMaxAttempts { get; set; } = 3;
 }
 
 /// <summary>Sign-in administration used by manage_users. Implemented by the auth Enrolment service.</summary>
@@ -67,6 +77,11 @@ public sealed class CmsContext(IStore store, IClock clock, IPublisher publisher,
     public IInviteSender Invites { get; set; } = new NoInviteSender();
     /// <summary>Encrypts recoverable secrets (webhook signing keys). Hosts set ASP.NET Data Protection; the default only suits tests.</summary>
     public Auth.ISecretProtector Secrets { get; set; } = new Auth.PlainSecretProtector();
+    /// <summary>Scores intent, brand and policy for agent review. Hosts set the Anthropic model when a key is configured; otherwise review fails closed to an Approver.</summary>
+    public Review.IReviewModel ReviewModel { get; set; } = new Review.UnavailableReviewModel();
+
+    /// <summary>The agent review settings that apply to a site.</summary>
+    public LiteCMS.Workflow.ReviewPolicy ReviewPolicyFor(Site site) => LiteCMS.Workflow.ReviewPolicy.FromSettings(site.Settings, Options.ReviewEnabledByDefault);
 
     public void RequireStepUp(CallerContext caller, string action) => caller.RequireStepUp(Clock.UtcNow, Options.StepUpWindow, Options.StepUpUrl, action);
 }
@@ -176,11 +191,23 @@ public sealed record ItemSummary(
 
 public sealed record VersionSummary(
     string Id, int VersionNo, string State, string Locale, string CreatedBy, DateTimeOffset UpdatedAt,
-    string? Title, string? SubmitNote, DateTimeOffset? PublishAt);
+    string? Title, string? SubmitNote, DateTimeOffset? PublishAt, string? StateLabel = null);
 
 internal static class Shape
 {
     public static string State(VersionState s) => JsonNamingPolicy.SnakeCaseLower.ConvertName(s.ToString());
+    public static string Enum<T>(T value) where T : struct, System.Enum => JsonNamingPolicy.SnakeCaseLower.ConvertName(value.ToString());
+    /// <summary>How people see the state, e.g. "Returned (by AI Agent)".</summary>
+    public static string StateLabel(VersionState s) => s switch
+    {
+        VersionState.Draft => "Draft",
+        VersionState.InReview => "In AI review",
+        VersionState.Returned => "Returned (by AI Agent)",
+        VersionState.PendingApproval => "Awaiting approval",
+        VersionState.Approved => "Approved",
+        VersionState.Published => "Live",
+        _ => "Archived",
+    };
     public static string Kind(ItemKind k) => k.ToString().ToLowerInvariant();
     public static string JobStatus(PublishJobStatus st) => st.ToString().ToLowerInvariant();
 
@@ -194,7 +221,7 @@ internal static class Shape
     }
 
     public static VersionSummary Version(ItemVersion v) =>
-        new(v.Id, v.VersionNo, State(v.State), v.Locale, v.CreatedBy, v.UpdatedAt, PageMeta.Parse(v.Meta).Title, v.SubmitNote, v.PublishAt);
+        new(v.Id, v.VersionNo, State(v.State), v.Locale, v.CreatedBy, v.UpdatedAt, PageMeta.Parse(v.Meta).Title, v.SubmitNote, v.PublishAt, StateLabel(v.State));
 }
 
 internal static class JsonMerge

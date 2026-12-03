@@ -10,5 +10,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/LiteCMS.Services/LiteCMS.Services.csproj" />
+    <ProjectReference Include="../../src/LiteCMS.AI/LiteCMS.AI.csproj" />
   </ItemGroup>
 </Project>

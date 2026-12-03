@@ -9,9 +9,11 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../Shared/HostComposition.cs" Link="HostComposition.cs" />
+    <Compile Include="../Shared/ReviewWorker.cs" Link="ReviewWorker.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../LiteCMS.Services/LiteCMS.Services.csproj" />
+    <ProjectReference Include="../LiteCMS.AI/LiteCMS.AI.csproj" />
     <ProjectReference Include="../LiteCMS.Repository.PostgreSql/LiteCMS.Repository.PostgreSql.csproj" />
     <ProjectReference Include="../LiteCMS.Search.Db/LiteCMS.Search.Db.csproj" />
     <ProjectReference Include="../LiteCMS.Search.Vector/LiteCMS.Search.Vector.csproj" />

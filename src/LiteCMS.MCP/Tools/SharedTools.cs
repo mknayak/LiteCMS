@@ -33,7 +33,7 @@ public sealed class SharedTools(IHttpContextAccessor http, IStore store, CmsCont
         [Description("What to look for: words, an exact \"phrase\", or a code like SKU-2041.")] string query,
         [Description("Limit to one site.")] string? site = null,
         [Description("Limit to one schema key, e.g. Testimonial.")] string? schema = null,
-        [Description("draft, pending_approval, approved, published.")] string? state = null,
+        [Description("draft, in_review, returned, pending_approval, approved, published.")] string? state = null,
         [Description("Path or URL prefix, e.g. /products.")] string? path = null,
         [Description("page, content or media.")] string? kind = null,
         [Description("auto (hybrid: keyword + embeddings, default), keyword (exact terms, codes) or semantic (meaning).")] string mode = "auto",

@@ -10,9 +10,12 @@ using LiteCMS.Workflow;
 namespace LiteCMS.Services.Review;
 
 public sealed record QueueEntry(ItemSummary Item, VersionSummary Version, string SubmittedBy, double AgeHours, string Risk, int UsedOnLivePages,
-    int? CheckErrors, int? CheckWarnings);
+    int? CheckErrors, int? CheckWarnings, string? WhyHere = null, ReviewView? AgentReview = null);
 
-/// <summary>approval_queue: pending submissions by site, age and risk (risk grows with reach: live pages affected).</summary>
+/// <summary>
+/// approval_queue: pending submissions by site, age and risk (risk grows with reach: live pages affected).
+/// With agent review on, only content the agents could not auto-approve lands here, each with why it needs a person.
+/// </summary>
 public sealed class ApprovalQueue(CmsContext ctx)
 {
     public async Task<IReadOnlyList<QueueEntry>> ExecuteAsync(CallerContext caller, string? site = null, CancellationToken ct = default)
@@ -30,8 +33,12 @@ public sealed class ApprovalQueue(CmsContext ctx)
             var risk = usedOn > 20 || item.Path == $"{Paths.WebRoot}/{Paths.HomeSlug}" ? "high" : usedOn > 0 || item.LiveVersionId is not null ? "medium" : "low";
             var run = await s.CheckRuns.GetLatestAsync(v.Id, ct);
             if (run is { Errors: > 0 } && risk == "low") risk = "medium";
+            var review = await s.Reviews.GetLatestAsync(v.Id, ct);
+            var why = review is { Outcome: ReviewOutcome.AwaitingApproval } ? review.Reason
+                : review is null && v.State == VersionState.PendingApproval ? "Submitted for approval (agent review is off for this site)" : null;
             list.Add(new QueueEntry(await Shape.ItemAsync(s, item, ct, latest: v), Shape.Version(v), v.SubmittedBy ?? v.CreatedBy,
-                Math.Round((ctx.Clock.UtcNow - v.UpdatedAt).TotalHours, 1), risk, usedOn, run?.Errors, run?.Warnings));
+                Math.Round((ctx.Clock.UtcNow - v.UpdatedAt).TotalHours, 1), risk, usedOn, run?.Errors, run?.Warnings,
+                why, review is null ? null : ReviewView.From(review, v)));
         }
         return list.OrderByDescending(e => e.Risk == "high").ThenByDescending(e => e.AgeHours).ToList();
     }
@@ -41,7 +48,7 @@ public sealed record AffectedPage(string ItemId, string? Url, string Title);
 public sealed record SubmissionReview(
     ItemSummary Item, VersionSummary Version, string? LiveVersionId, IReadOnlyList<DiffEntry> Changes,
     IReadOnlyList<CheckFinding> Findings, IReadOnlyList<AffectedPage> AffectedLivePages, IReadOnlyList<Comment> Comments, string PreviewUrl,
-    CheckRun? SubmittedChecks);
+    CheckRun? SubmittedChecks, ReviewView? AgentReview = null, ContentBrief? Brief = null);
 
 /// <summary>review_submission: what changed against live, check results, and which live pages a change affects.</summary>
 public sealed class ReviewSubmission(CmsContext ctx)
@@ -60,7 +67,8 @@ public sealed class ReviewSubmission(CmsContext ctx)
             if (await s.Items.GetAsync(id, ct) is { } p) affected.Add(new AffectedPage(p.Id, Paths.TreePathToUrl(p.Path), p.Name));
         var comments = await s.Comments.ListByVersionAsync(version.Id, ct);
         return new SubmissionReview(await Shape.ItemAsync(s, item, ct, latest: version), Shape.Version(version), item.LiveVersionId, changes, findings,
-            affected, comments, ctx.Preview.UrlFor(version.Id), await s.CheckRuns.GetLatestAsync(version.Id, ct));
+            affected, comments, ctx.Preview.UrlFor(version.Id), await s.CheckRuns.GetLatestAsync(version.Id, ct),
+            await s.Reviews.GetLatestAsync(version.Id, ct) is { } rr ? ReviewView.From(rr, version) : null, ContentBrief.Parse(version.Brief));
     }
 }
 
@@ -95,6 +103,10 @@ public sealed class Approve(CmsContext ctx)
         {
             (item, version) = await Load.TargetAsync(s, caller, input.Version, Permission.Approve, i => i.LatestVersionId, ct);
             ApprovalRules.EnsureCanApprove(version, caller.UserId);
+            // Version binding: an agent review result (and so this approval) applies to one exact content version and brief.
+            if (await s.Reviews.GetLatestAsync(version.Id, ct) is { Status: ReviewStatus.Completed } reviewed && reviewed.ReviewHash != ReviewHash.For(version))
+                throw CmsException.Conflict($"v{version.VersionNo} changed after the AI review, so neither applies to what is there now.",
+                    "Reject it so the author submits again; the review re-runs on the new content.");
             if (!opts.DryRun && (input.PublishNow || input.PublishAt is not null)) ctx.RequireStepUp(caller, "approve and publish");
             var findings = await DraftChecks.RunAsync(ctx, s, caller, item, version, strict: true, ct);
             var blocking = findings.Where(f => f.Severity == Severity.Error).ToList();

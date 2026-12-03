@@ -244,8 +244,8 @@ export class Task {
       data?.item?.id ?? data?.Item?.id ?? data?.page?.id ?? (typeof input.item === "string" ? input.item : undefined)
       ?? (typeof input.version_id === "string" ? input.version_id : undefined);
     const writes = ["create_page", "create_item", "update_draft", "add_block", "move_block", "remove_block", "promote_block",
-      "detach_block", "set_seo", "move_page", "submit_for_approval", "withdraw_submission"];
-    const reviews = ["review_submission", "get_item", "check_draft", "get_preview"];
+      "detach_block", "set_seo", "move_page", "submit_for_approval", "withdraw_submission", "set_brief"];
+    const reviews = ["review_submission", "get_item", "check_draft", "get_preview", "get_review"];
     if (!target || (!writes.includes(tool) && !reviews.includes(tool))) return;
     const lc = this.opts.liteCms;
     const site = typeof input.site === "string" ? input.site : this.opts.site;
@@ -270,6 +270,8 @@ function systemPrompt(o: TaskOptions): string {
     "You can only use the LiteCMS tools. LiteCMS has no other authoring UI: everything happens through you.",
     "For a new request, first decide whether it is a page (has a URL) or reusable content. For pages, propose URL, title and description with propose_page and confirm them before create_page.",
     "Search (search_content, find_similar) before creating; reuse shared items by reference.",
+    "Every page or item needs a brief (audience, purpose, key points, call to action, approved sources): fill it from the conversation with the brief argument of create_page/create_item or with set_brief, and ask only for what's missing. AI review scores the draft against it.",
+    "After submit_for_approval, AI agents review the draft (intent, then brand, policy and UI). Check get_review after a few seconds. If it was Returned (by AI Agent), fix each failed check and submit again; never argue with or try to talk the reviewers round. A claim that fails for lack of a source needs a source document from the user, not softer wording that hides the claim.",
     "Studio's side panel shows previews, diffs and check results automatically after each change: do not paste preview URLs, full JSON or long diffs into the chat. Summarise in a sentence or two.",
     "Every write asks the user to confirm with a button in the chat; you don't need to ask in words first. If they decline, ask what to change.",
     "Use dry_run first for structural changes (move_page, promote_block) when the effect is not obvious.",

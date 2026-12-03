@@ -41,7 +41,14 @@ public sealed class SubmitForApproval(CmsContext ctx)
             throw CmsException.Invalid($"{errors.Count} problem(s) must be fixed before submitting.", "Fix them with update_draft or set_seo, then submit again.",
                 errors.Select(e => $"{e.Path}: {e.Message}").ToList());
 
-        var evt = VersionWorkflow.Apply(version, WorkflowAction.Submit, caller.UserId, caller.Agent, input.Note, ctx.Clock.UtcNow);
+        // Agent review: AI agents score the draft against its brief and the site's standards before any person sees it.
+        var site = await s.Sites.GetAsync(item.SiteId, ct) ?? throw CmsException.NotFound("Site", item.SiteId);
+        var review = ctx.ReviewPolicyFor(site).Enabled;
+        if (review && Review.ContentBrief.Parse(version.Brief).MissingForReview() is { Count: > 0 } missing)
+            throw CmsException.Invalid("AI review scores the draft against its brief, and the brief is incomplete.",
+                "Ask the author what this is for, save it with set_brief (purpose, key points, audience, call to action, sources), then submit again.", missing);
+
+        var evt = VersionWorkflow.Apply(version, review ? WorkflowAction.StartReview : WorkflowAction.Submit, caller.UserId, caller.Agent, input.Note, ctx.Clock.UtcNow);
         version.SubmittedBy = caller.UserId;
         version.SubmitNote = input.Note;
         version.PublishAt = input.PublishAt?.ToUniversalTime();
@@ -52,7 +59,9 @@ public sealed class SubmitForApproval(CmsContext ctx)
         await s.Outbox.EnqueueAsync(OutboxKinds.VersionStateChanged, JsonSerializer.Serialize(new { version_id = version.Id, item_id = item.Id, site_id = item.SiteId }), ct);
 
         var warn = findings.Count(f => f.Severity != Severity.Info);
-        var summary = $"Submitted v{version.VersionNo} of {item.Path} for approval" + (warn > 0 ? $" with {warn} finding(s) for the approver." : ".");
+        var summary = review
+            ? $"Submitted v{version.VersionNo} of {item.Path}. AI agents are reviewing it now (intent, then brand, policy and UI); get_review shows the result."
+            : $"Submitted v{version.VersionNo} of {item.Path} for approval" + (warn > 0 ? $" with {warn} finding(s) for the approver." : ".");
         await Audit.WriteAsync(s, ctx, caller, "submit_for_approval", summary, item.SiteId, item.Id, version.Id, ct: ct);
         await Webhooks.WebhookQueue.EnqueueAsync(s, ctx.Clock, item.SiteId, WebhookEvents.VersionSubmitted, VersionEvent(item, version), ct);
         if (!opts.DryRun) await s.CommitAsync(ct);
@@ -97,32 +106,39 @@ public sealed class RequestSchema(CmsContext ctx)
 }
 
 public sealed record WorkEntry(ItemSummary Item, VersionSummary Version, IReadOnlyList<string> Comments);
-public sealed record MyWorkResult(IReadOnlyList<WorkEntry> Drafts, IReadOnlyList<WorkEntry> Pending, IReadOnlyList<WorkEntry> Rejected);
+public sealed record MyWorkResult(IReadOnlyList<WorkEntry> Drafts, IReadOnlyList<WorkEntry> Pending, IReadOnlyList<WorkEntry> Rejected,
+    IReadOnlyList<WorkEntry>? InReview = null, IReadOnlyList<WorkEntry>? ReturnedByAgent = null);
 
-/// <summary>my_work: the author's drafts, pending submissions and rejections with comments.</summary>
+/// <summary>my_work: the author's drafts, pending submissions, rejections and drafts returned by the AI Agent, with comments.</summary>
 public sealed class MyWork(CmsContext ctx)
 {
     public async Task<MyWorkResult> ExecuteAsync(CallerContext caller, string? site = null, CancellationToken ct = default)
     {
         await using var s = await ctx.Store.OpenAsync(ct);
         var siteId = site is null ? null : (await Load.SiteAsync(s, site, ct)).Id;
-        var mine = await s.Versions.QueryAsync(new VersionQuery(siteId, [VersionState.Draft, VersionState.PendingApproval], caller.UserId, Take: 100), ct);
+        var mine = await s.Versions.QueryAsync(new VersionQuery(siteId,
+            [VersionState.Draft, VersionState.PendingApproval, VersionState.InReview, VersionState.Returned], caller.UserId, Take: 100), ct);
         var drafts = new List<WorkEntry>();
         var pending = new List<WorkEntry>();
         var rejected = new List<WorkEntry>();
+        var inReview = new List<WorkEntry>();
+        var returned = new List<WorkEntry>();
         foreach (var v in mine)
         {
             var item = await s.Items.GetAsync(v.ItemId, ct);
             if (item is null || item.ArchivedAt is not null || !caller.Has(item.SiteId, Permission.ReadDrafts)) continue;
+            if (v.State == VersionState.Returned && item.LatestVersionId != v.Id) continue; // already superseded by a newer draft
             var events = await s.Versions.ListEventsAsync(v.Id, ct);
             var comments = (await s.Comments.ListByVersionAsync(v.Id, ct)).Where(c => c.ResolvedAt is null)
                 .Select(c => c.FieldPath is null ? c.Body : $"{c.FieldPath}: {c.Body}").ToList();
             var entry = new WorkEntry(await Shape.ItemAsync(s, item, ct, latest: v), Shape.Version(v), comments);
             if (v.State == VersionState.PendingApproval) pending.Add(entry);
+            else if (v.State == VersionState.InReview) inReview.Add(entry);
+            else if (v.State == VersionState.Returned) returned.Add(entry);
             else if (events.LastOrDefault() is { FromState: VersionState.PendingApproval or VersionState.Approved, ToState: VersionState.Draft } last
                      && last.ActorUserId != caller.UserId) rejected.Add(entry);
             else drafts.Add(entry);
         }
-        return new MyWorkResult(drafts, pending, rejected);
+        return new MyWorkResult(drafts, pending, rejected, inReview, returned);
     }
 }

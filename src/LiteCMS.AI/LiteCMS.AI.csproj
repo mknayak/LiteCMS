@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><RootNamespace>LiteCMS.AI</RootNamespace></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../LiteCMS.Core/LiteCMS.Core.csproj" />
+    <ProjectReference Include="../LiteCMS.Workflow/LiteCMS.Workflow.csproj" />
+    <ProjectReference Include="../LiteCMS.Services/LiteCMS.Services.csproj" />
+  </ItemGroup>
+</Project>

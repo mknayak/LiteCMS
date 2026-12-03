@@ -36,6 +36,17 @@ public static class HostComposition
             AllowPersonalApiKeys = string.Equals(section["Auth:AllowPersonalApiKeys"], "true", StringComparison.OrdinalIgnoreCase),
             PersonalKeysSkipStepUp = string.Equals(section["Auth:PersonalKeysSkipStepUp"], "true", StringComparison.OrdinalIgnoreCase),
             AllowLocalWebhooks = string.Equals(section["Webhooks:AllowLocalHttp"], "true", StringComparison.OrdinalIgnoreCase),
+            // Agent review: on for sites that don't say otherwise only when configured (site settings.review.enabled wins).
+            ReviewEnabledByDefault = string.Equals(section["Review:Enabled"], "true", StringComparison.OrdinalIgnoreCase),
+        };
+        if (int.TryParse(section["Review:ModelTimeoutSeconds"], out var rts) && rts > 0) cms.ReviewModelTimeout = TimeSpan.FromSeconds(rts);
+        // The organisation's key for review scoring (not a Studio user's key). Without one, review fails closed: drafts go to an Approver.
+        var reviewKey = section["Review:AnthropicApiKey"] ?? config["LITECMS_REVIEW_API_KEY"];
+        var anthropic = new LiteCMS.AI.AnthropicOptions
+        {
+            ApiKey = reviewKey ?? "",
+            Model = section["Review:Model"] ?? config["LITECMS_REVIEW_MODEL"] ?? "claude-sonnet-5-5",
+            BaseUrl = section["Review:AnthropicBaseUrl"] ?? "https://api.anthropic.com",
         };
         var publishing = new PublishingOptions
         {
@@ -83,6 +94,8 @@ public static class HostComposition
         {
             var ctx = ActivatorUtilities.CreateInstance<CmsContext>(sp);
             ctx.Secrets = sp.GetRequiredService<ISecretProtector>();
+            if (!string.IsNullOrWhiteSpace(anthropic.ApiKey))
+                ctx.ReviewModel = new LiteCMS.AI.AnthropicReviewModel(new HttpClient { Timeout = TimeSpan.FromSeconds(120) }, anthropic);
             return ctx;
         });
         services.AddSingleton<Authenticator>();

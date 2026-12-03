@@ -32,6 +32,7 @@ public interface IStoreSession : IAsyncDisposable
     IPromptRepository Prompts { get; }
     IAuthRepository Auth { get; }
     IWebhookRepository Webhooks { get; }
+    IReviewRunRepository Reviews { get; }
     Task CommitAsync(CancellationToken ct = default);
 }
 
@@ -286,4 +287,20 @@ public interface IWebhookRepository
     Task<IReadOnlyList<WebhookDelivery>> ListDeliveriesAsync(string webhookId, int take = 20, CancellationToken ct = default);
     /// <summary>Pending deliveries due now, locked for this transaction (other workers skip them), oldest first.</summary>
     Task<IReadOnlyList<WebhookDelivery>> ClaimDueAsync(DateTimeOffset now, int max, CancellationToken ct = default);
+}
+
+public sealed record ReviewRunQuery(string? SiteId = null, ReviewOutcome? Outcome = null, bool? SpotCheckOpen = null, int Take = 50);
+
+/// <summary>Agent review runs. One running run per version and hash at a time (claimed with <see cref="TryStartAsync"/>).</summary>
+public interface IReviewRunRepository
+{
+    /// <summary>Inserts a running run unless one is already running for the same version and hash. Returns false if another worker has it.</summary>
+    Task<bool> TryStartAsync(ReviewRun run, CancellationToken ct = default);
+    Task UpdateAsync(ReviewRun run, CancellationToken ct = default);
+    Task<ReviewRun?> GetAsync(string id, CancellationToken ct = default);
+    Task<ReviewRun?> GetLatestAsync(string versionId, CancellationToken ct = default);
+    Task<IReadOnlyList<ReviewRun>> ListByVersionAsync(string versionId, CancellationToken ct = default);
+    Task<IReadOnlyList<ReviewRun>> QueryAsync(ReviewRunQuery query, CancellationToken ct = default);
+    /// <summary>Runs still marked running that started before <paramref name="before"/> (a worker died mid-review).</summary>
+    Task<IReadOnlyList<ReviewRun>> ListStaleAsync(DateTimeOffset before, CancellationToken ct = default);
 }

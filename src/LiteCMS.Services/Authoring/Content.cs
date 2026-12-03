@@ -40,7 +40,7 @@ public sealed class ProposeContent(CmsContext ctx)
     }
 }
 
-public sealed record CreateItemInput(string Site, string Schema, string Name, JsonObject Fields, string? Slug = null, string? Locale = null);
+public sealed record CreateItemInput(string Site, string Schema, string Name, JsonObject Fields, string? Slug = null, string? Locale = null, JsonObject? Brief = null);
 
 /// <summary>create_item: creates a reusable content item (or a shared component instance, or a media item) under Data.</summary>
 public sealed class CreateItem(CmsContext ctx)
@@ -51,6 +51,11 @@ public sealed class CreateItem(CmsContext ctx)
         var site = await Load.SiteAsync(s, caller, input.Site, Permission.EditContent, ct);
         var writer = new ContentWriter(ctx, s);
         var (item, version, diff) = await ContentItems.CreateAsync(ctx, s, writer, caller, site, input.Schema, input.Name, input.Slug, input.Fields, input.Locale, ct);
+        if (input.Brief is not null)
+        {
+            version.Brief = Review.ContentBrief.Merge("{}", input.Brief).ToJson();
+            await s.Versions.UpdateAsync(version, ct);
+        }
         var summary = $"Created draft {input.Schema} \"{item.Name}\" at {item.Path}.";
         await Audit.WriteAsync(s, ctx, caller, "create_item", summary, site.Id, item.Id, version.Id, diff, ct: ct);
         var result = new CreatedItem(await Shape.ItemAsync(s, item, ct, site, version), Shape.Version(version), ctx.Preview.UrlFor(version.Id));

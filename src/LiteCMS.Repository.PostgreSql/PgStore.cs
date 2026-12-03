@@ -42,6 +42,7 @@ internal sealed class PgStoreSession : IStoreSession
         Prompts = new PgPrompts(db);
         Auth = new PgAuth(db);
         Webhooks = new PgWebhooks(db);
+        Reviews = new PgReviewRuns(db);
     }
 
     public ISiteRepository Sites { get; }
@@ -62,6 +63,7 @@ internal sealed class PgStoreSession : IStoreSession
     public IPromptRepository Prompts { get; }
     public IAuthRepository Auth { get; }
     public IWebhookRepository Webhooks { get; }
+    public IReviewRunRepository Reviews { get; }
 
     public async Task CommitAsync(CancellationToken ct = default)
     {
@@ -227,7 +229,7 @@ internal sealed class PgVersions(Db db) : IVersionRepository
         State = Parse<VersionState>(r.Str("state")), BasedOnVersionId = r.StrN("based_on_version_id"), ContentHash = r.Str("content_hash"),
         CreatedBy = r.Str("created_by"), CreatedAt = r.Dto("created_at"), UpdatedAt = r.Dto("updated_at"),
         SubmittedBy = r.StrN("submitted_by"), SubmitNote = r.StrN("submit_note"), PublishAt = r.DtoN("publish_at"),
-        UnpublishAt = r.DtoN("unpublish_at"), ApprovedBy = r.StrN("approved_by"),
+        UnpublishAt = r.DtoN("unpublish_at"), ApprovedBy = r.StrN("approved_by"), Brief = r.Str("brief"),
     };
 
     private static VersionEvent MapEvent(DbDataReader r) => new()
@@ -283,16 +285,16 @@ internal sealed class PgVersions(Db db) : IVersionRepository
     public Task AddAsync(ItemVersion v, CancellationToken ct = default) => db.ExecAsync(
         """
         INSERT INTO item_version (id, item_id, site_id, version_no, locale, schema_version_id, fields, meta, state, based_on_version_id,
-            content_hash, created_by, created_at, updated_at, submitted_by, submit_note, publish_at, unpublish_at, approved_by)
+            content_hash, created_by, created_at, updated_at, submitted_by, submit_note, publish_at, unpublish_at, approved_by, brief)
         VALUES (@id, @item_id, @site_id, @version_no, @locale, @schema_version_id, @fields::jsonb, @meta::jsonb, @state, @based_on_version_id,
-            @content_hash, @created_by, @created_at, @updated_at, @submitted_by, @submit_note, @publish_at, @unpublish_at, @approved_by)
+            @content_hash, @created_by, @created_at, @updated_at, @submitted_by, @submit_note, @publish_at, @unpublish_at, @approved_by, @brief::jsonb)
         """, Args(v), ct);
 
     public Task UpdateAsync(ItemVersion v, CancellationToken ct = default) => db.ExecAsync(
         """
         UPDATE item_version SET schema_version_id=@schema_version_id, fields=@fields::jsonb, meta=@meta::jsonb, state=@state,
             content_hash=@content_hash, updated_at=@updated_at, submitted_by=@submitted_by, submit_note=@submit_note,
-            publish_at=@publish_at, unpublish_at=@unpublish_at, approved_by=@approved_by
+            publish_at=@publish_at, unpublish_at=@unpublish_at, approved_by=@approved_by, brief=@brief::jsonb
         WHERE id=@id
         """, Args(v), ct);
 
@@ -301,7 +303,7 @@ internal sealed class PgVersions(Db db) : IVersionRepository
         id = v.Id, item_id = v.ItemId, site_id = v.SiteId, version_no = v.VersionNo, locale = v.Locale, schema_version_id = v.SchemaVersionId,
         fields = v.Fields, meta = v.Meta, state = Snake(v.State), based_on_version_id = v.BasedOnVersionId, content_hash = v.ContentHash,
         created_by = v.CreatedBy, created_at = v.CreatedAt, updated_at = v.UpdatedAt, submitted_by = v.SubmittedBy, submit_note = v.SubmitNote,
-        publish_at = v.PublishAt, unpublish_at = v.UnpublishAt, approved_by = v.ApprovedBy,
+        publish_at = v.PublishAt, unpublish_at = v.UnpublishAt, approved_by = v.ApprovedBy, brief = string.IsNullOrWhiteSpace(v.Brief) ? "{}" : v.Brief,
     };
 
     public Task AddEventAsync(VersionEvent e, CancellationToken ct = default) => db.ExecAsync(
@@ -917,4 +919,70 @@ internal sealed class PgWebhooks(Db db) : IWebhookRepository
             ORDER BY next_attempt_at LIMIT @n FOR UPDATE SKIP LOCKED
             """,
             new { now, n = max }, MapDelivery, ct);
+}
+
+internal sealed class PgReviewRuns(Db db) : IReviewRunRepository
+{
+    private const string Cols = """
+        id, version_id, item_id, site_id, version_no, review_hash, status, outcome, reason, dimensions::text AS dimensions, model,
+        started_at, finished_at, spot_check, spot_check_verdict, spot_check_by, spot_check_note, spot_check_at
+        """;
+
+    private static ReviewRun Map(DbDataReader r) => new()
+    {
+        Id = r.Str("id"), VersionId = r.Str("version_id"), ItemId = r.Str("item_id"), SiteId = r.Str("site_id"), VersionNo = r.Int("version_no"),
+        ReviewHash = r.Str("review_hash"), Status = Parse<ReviewStatus>(r.Str("status")), Outcome = Parse<ReviewOutcome>(r.Str("outcome")),
+        Reason = r.StrN("reason"), Dimensions = r.Str("dimensions"), Model = r.StrN("model"), StartedAt = r.Dto("started_at"),
+        FinishedAt = r.DtoN("finished_at"), SpotCheck = r.Bool("spot_check"), SpotCheckVerdict = r.StrN("spot_check_verdict"),
+        SpotCheckBy = r.StrN("spot_check_by"), SpotCheckNote = r.StrN("spot_check_note"), SpotCheckAt = r.DtoN("spot_check_at"),
+    };
+
+    private static object Args(ReviewRun x) => new
+    {
+        id = x.Id, version_id = x.VersionId, item_id = x.ItemId, site_id = x.SiteId, version_no = x.VersionNo, review_hash = x.ReviewHash,
+        status = Snake(x.Status), outcome = Snake(x.Outcome), reason = x.Reason, dimensions = x.Dimensions, model = x.Model,
+        started_at = x.StartedAt, finished_at = x.FinishedAt, spot_check = x.SpotCheck, spot_check_verdict = x.SpotCheckVerdict,
+        spot_check_by = x.SpotCheckBy, spot_check_note = x.SpotCheckNote, spot_check_at = x.SpotCheckAt,
+    };
+
+    public async Task<bool> TryStartAsync(ReviewRun run, CancellationToken ct = default) =>
+        await db.ExecAsync(
+            """
+            INSERT INTO review_run (id, version_id, item_id, site_id, version_no, review_hash, status, outcome, reason, dimensions, model,
+                started_at, finished_at, spot_check, spot_check_verdict, spot_check_by, spot_check_note, spot_check_at)
+            VALUES (@id, @version_id, @item_id, @site_id, @version_no, @review_hash, @status, @outcome, @reason, @dimensions::jsonb, @model,
+                @started_at, @finished_at, @spot_check, @spot_check_verdict, @spot_check_by, @spot_check_note, @spot_check_at)
+            ON CONFLICT DO NOTHING
+            """, Args(run), ct) == 1;
+
+    public Task UpdateAsync(ReviewRun run, CancellationToken ct = default) => db.ExecAsync(
+        """
+        UPDATE review_run SET status=@status, outcome=@outcome, reason=@reason, dimensions=@dimensions::jsonb, model=@model,
+            finished_at=@finished_at, spot_check=@spot_check, spot_check_verdict=@spot_check_verdict, spot_check_by=@spot_check_by,
+            spot_check_note=@spot_check_note, spot_check_at=@spot_check_at
+        WHERE id=@id
+        """, Args(run), ct);
+
+    public Task<ReviewRun?> GetAsync(string id, CancellationToken ct = default) =>
+        db.FirstAsync($"SELECT {Cols} FROM review_run WHERE id = @id", new { id }, Map, ct);
+
+    public Task<ReviewRun?> GetLatestAsync(string versionId, CancellationToken ct = default) =>
+        db.FirstAsync($"SELECT {Cols} FROM review_run WHERE version_id = @v ORDER BY started_at DESC LIMIT 1", new { v = versionId }, Map, ct);
+
+    public async Task<IReadOnlyList<ReviewRun>> ListByVersionAsync(string versionId, CancellationToken ct = default) =>
+        await db.QueryAsync($"SELECT {Cols} FROM review_run WHERE version_id = @v ORDER BY started_at DESC", new { v = versionId }, Map, ct);
+
+    public async Task<IReadOnlyList<ReviewRun>> QueryAsync(ReviewRunQuery q, CancellationToken ct = default) =>
+        await db.QueryAsync(
+            $"""
+            SELECT {Cols} FROM review_run
+            WHERE (@site_id::text IS NULL OR site_id = @site_id)
+              AND (@outcome::text IS NULL OR outcome = @outcome)
+              AND (@spot::boolean IS NULL OR (@spot AND spot_check AND spot_check_verdict IS NULL) OR (NOT @spot AND spot_check AND spot_check_verdict IS NOT NULL))
+            ORDER BY started_at DESC LIMIT @take
+            """,
+            new { site_id = q.SiteId, outcome = q.Outcome is null ? null : Snake(q.Outcome.Value), spot = q.SpotCheckOpen, take = q.Take }, Map, ct);
+
+    public async Task<IReadOnlyList<ReviewRun>> ListStaleAsync(DateTimeOffset before, CancellationToken ct = default) =>
+        await db.QueryAsync($"SELECT {Cols} FROM review_run WHERE status = 'running' AND started_at < @before LIMIT 100", new { before }, Map, ct);
 }

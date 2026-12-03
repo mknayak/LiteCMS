@@ -59,6 +59,17 @@ public class DependencyRules
     }
 
     [Fact]
+    public void AI_provider_stays_outside_the_libraries()
+    {
+        // The review model is chosen by hosts; no library may depend on a provider implementation.
+        foreach (var a in All) Assert.DoesNotContain("LiteCMS.AI", RefsOf(a));
+        var path = Path.Combine(AppContext.BaseDirectory, "LiteCMS.AI.dll");
+        if (!File.Exists(path)) return;
+        var refs = Assembly.LoadFrom(path).GetReferencedAssemblies().Select(a => a.Name!).ToList();
+        Assert.DoesNotContain(refs, r => r.StartsWith("Npgsql") || r.StartsWith("ModelContextProtocol") || r == "LiteCMS.Repository.PostgreSql");
+    }
+
+    [Fact]
     public void Workflow_and_identity_never_call_services()
     {
         Assert.DoesNotContain("LiteCMS.Services", RefsOf("LiteCMS.Workflow"));

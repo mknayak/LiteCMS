@@ -181,12 +181,14 @@ app.get("/api/work", need, wrap(async (req, res) => {
   const site = String(req.query.site ?? "");
   const c = lc(s);
   const roles = rolesOn(s, site);
-  const [work, queue] = await Promise.all([
+  const approver = roles.includes("approver") || roles.includes("admin");
+  const [work, queue, spots] = await Promise.all([
     roles.includes("author") ? c.call("my_work", { site }) : Promise.resolve(null),
-    roles.includes("approver") ? c.call("approval_queue", { site }) : Promise.resolve(null),
+    approver ? c.call("approval_queue", { site }) : Promise.resolve(null),
+    approver ? c.call("spot_checks", { site }).catch(() => null) : Promise.resolve(null),
   ]);
   await c.close();
-  res.json({ work, queue });
+  res.json({ work, queue, spots });
 }));
 
 app.get("/api/prompts", need, wrap(async (req, res) => {
@@ -224,11 +226,12 @@ app.get("/api/item", need, wrap(async (req, res) => {
   try {
     const detail = await c.call<any>("get_item", { item, site, include_fields: true });
     const id = detail.item?.id ?? item;
-    const [preview, checks] = await Promise.all([
+    const [preview, checks, review] = await Promise.all([
       c.call("get_preview", { item: id, site }).catch(() => null),
       c.call("check_draft", { item: id, site }).catch(() => null),
+      c.call("get_review", { item: id, site }).catch(() => null),
     ]);
-    res.json({ ...detail, preview, checks });
+    res.json({ ...detail, preview, checks, review });
   } finally { await c.close(); }
 }));
 
@@ -252,6 +255,7 @@ const ACTIONS: Record<string, (b: any, site: string) => [string, Record<string, 
   approve: (b) => ["approve", { version_id: b.version, comment: b.comment || undefined, publish_now: b.publishNow !== false }],
   reject: (b) => ["reject", { version_id: b.version, reason: String(b.reason ?? "").trim() || "Changes requested." }],
   comment: (b) => ["comment", { version_id: b.version, body: String(b.body ?? ""), field_path: b.fieldPath || undefined }],
+  spot_check: (b) => ["spot_check", { review_id: b.review, verdict: b.verdict === "disagree" ? "disagree" : "agree", note: b.note || undefined }],
 };
 
 app.post("/api/actions", need, wrap(async (req, res) => {

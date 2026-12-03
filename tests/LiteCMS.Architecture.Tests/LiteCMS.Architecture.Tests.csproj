@@ -13,5 +13,6 @@
     <ProjectReference Include="../../src/LiteCMS.Repository.PostgreSql/LiteCMS.Repository.PostgreSql.csproj" />
     <ProjectReference Include="../../src/LiteCMS.Search.Db/LiteCMS.Search.Db.csproj" />
     <ProjectReference Include="../../src/LiteCMS.Publishing.FileSystem/LiteCMS.Publishing.FileSystem.csproj" />
+    <ProjectReference Include="../../src/LiteCMS.AI/LiteCMS.AI.csproj" />
   </ItemGroup>
 </Project>

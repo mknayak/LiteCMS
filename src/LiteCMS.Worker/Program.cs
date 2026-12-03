@@ -3,12 +3,14 @@ using Microsoft.Extensions.Hosting;
 using LiteCMS.Hosting;
 using LiteCMS.Worker;
 
-// Worker host: drains the outbox (search indexing), runs scheduled publishes, and cleans up.
+// Worker host: drains the outbox (search indexing), runs agent review and scheduled publishes, and cleans up.
 var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddLiteCms(builder.Configuration);
 builder.Services.AddHostedService<OutboxWorker>();
 builder.Services.AddHostedService<ScheduleWorker>();
 builder.Services.AddHostedService<EmbeddingWorker>();
+// Agent review: AI agents score submitted drafts; passing ones auto-approve and publish.
+builder.Services.AddHostedService<ReviewWorker>();
 builder.Services.AddHostedService<AuthHousekeepingWorker>();
 // Webhooks: signed, retried, SSRF-guarded deliveries.
 var allowLocalWebhooks = string.Equals(builder.Configuration["LiteCMS:Webhooks:AllowLocalHttp"], "true", StringComparison.OrdinalIgnoreCase);

@@ -154,12 +154,16 @@ internal sealed class ContentWriter(CmsContext ctx, IStoreSession s)
         if (latest is not null && latest.State == VersionState.PendingApproval)
             throw CmsException.Conflict("This item has a version pending approval.",
                 "Use withdraw_submission to pull it back to draft, edit, then submit again.");
+        if (latest is not null && latest.State == VersionState.InReview)
+            throw CmsException.Conflict("This item is in AI review right now.",
+                "Wait for the result (get_review), or use withdraw_submission to pull it back to draft and edit.");
         var all = await s.Versions.ListByItemAsync(item.Id, ct);
         var draft = new ItemVersion
         {
             ItemId = item.Id, SiteId = item.SiteId, VersionNo = all.Count == 0 ? 1 : all.Max(v => v.VersionNo) + 1,
             Locale = latest?.Locale ?? "en", Fields = latest?.Fields ?? "{}", Meta = latest?.Meta ?? "{}",
             BasedOnVersionId = latest?.Id, State = VersionState.Draft, CreatedBy = caller.UserId,
+            Brief = latest?.Brief ?? "{}", // a returned or published version's brief carries into the next draft
         };
         return (draft, true);
     }

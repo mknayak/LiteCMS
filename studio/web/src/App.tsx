@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  api, type Checks, type DiffEntry, type ItemDetail, type ItemSummary, type Me, type Pointer, type Prompt, type TaskEvent, type TreeNode,
+  api, type Checks, type DiffEntry, type DimensionView, type ReviewStatus, type ReviewView, type ItemDetail, type ItemSummary, type Me, type Pointer, type Prompt, type TaskEvent, type TreeNode,
 } from "./api";
 
 export function App() {
@@ -284,11 +284,12 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
                 onDrop={(key) => setPointers((p) => p.filter((x) => x.key !== key))} />
             </section>
             <Canvas visible={pane === "canvas"} detail={detail} error={detailError} openItem={openItem} roles={roles} taskChanges={taskChanges}
-              pointers={pointers} onPoint={point} onAct={act} onReload={() => openItem && loadItem(openItem)} />
+              pointers={pointers} onPoint={point} onAct={act} onReload={() => openItem && loadItem(openItem)}
+              onAsk={(text) => { setPane("chat"); void send(text); }} onSettled={afterChange} />
           </div>
         </>
       ) : (
-        <Approver site={site} queue={work?.queue ?? []} onAct={act}
+        <Approver site={site} queue={work?.queue ?? []} spots={work?.spots ?? null} onAct={act}
           onAskAi={(item) => startTask({ text: `Review the submission for ${item}: summarise what changed, the check results and which live pages are affected. Don't approve until I say so.` })} />
       )}
 
@@ -347,8 +348,9 @@ function Navigator({ site, work, tick, openItem, openPath, visible, collapsed, o
   }, [openPath]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const mine: Array<[string, string, any[]]> = [
-    ["Returned", "returned", work?.work?.rejected ?? []],
-    ["In review", "review", work?.work?.pending ?? []],
+    ["Returned", "returned", [...(work?.work?.returnedByAgent ?? []), ...(work?.work?.rejected ?? [])]],
+    ["In AI review", "review", work?.work?.inReview ?? []],
+    ["Awaiting approval", "review", work?.work?.pending ?? []],
     ["Drafts", "draft", work?.work?.drafts ?? []],
   ];
   const mineCount = mine.reduce((n, [, , l]) => n + l.length, 0);
@@ -396,7 +398,7 @@ function Navigator({ site, work, tick, openItem, openPath, visible, collapsed, o
                 <div className={`grp g-${cls}`}>{g} <span className="muted">{list.length}</span></div>
                 {list.map((w: any) => (
                   <Row key={w.version.id} name={w.item.name} sub={w.item.url ?? w.item.path} stateClass={cls}
-                    note={w.comments?.length ? `${w.comments.length} comment${w.comments.length > 1 ? "s" : ""}` : undefined}
+                    note={w.version?.state === "returned" ? "by AI Agent" : w.comments?.length ? `${w.comments.length} comment${w.comments.length > 1 ? "s" : ""}` : undefined}
                     on={openItem === w.item.id} onClick={() => onOpen(w.item.id, w.item.name)} />
                 ))}
               </div>
@@ -480,7 +482,9 @@ function Row({ name, sub, state, live, stateClass, note, title, folder, count, d
 function statusOf(state?: string | null, live?: boolean): { cls: string; text: string } {
   switch (state) {
     case "published": return { cls: "live", text: "Live" };
-    case "pending_approval": return { cls: "review", text: "In review" };
+    case "pending_approval": return { cls: "review", text: "Awaiting approval" };
+    case "in_review": return { cls: "review", text: "In AI review" };
+    case "returned": return { cls: "returned", text: "Returned (by AI Agent)" };
     case "approved": return { cls: "review", text: "Approved" };
     case "rejected": return { cls: "returned", text: "Returned" };
     case "draft": return live ? { cls: "livedraft", text: "Live, with unpublished edits" } : { cls: "draft", text: "Draft, not live" };
@@ -600,12 +604,13 @@ function Composer({ busy, hasTask, pointers, onSend, onDrop }: {
 // Canvas: proof. Preview (pickable), blocks, changes, checks, JSON, history, and one-click actions.
 // ------------------------------------------------------------------------------------------------------------------
 
-type CanvasTab = "preview" | "blocks" | "changes" | "checks" | "json" | "history";
+type CanvasTab = "preview" | "review" | "brief" | "blocks" | "changes" | "checks" | "json" | "history";
 
-function Canvas({ visible, detail, error, openItem, roles, taskChanges, pointers, onPoint, onAct, onReload }: {
+function Canvas({ visible, detail, error, openItem, roles, taskChanges, pointers, onPoint, onAct, onReload, onAsk, onSettled }: {
   visible: boolean; detail: ItemDetail | null; error: string; openItem: string | null; roles: string[];
   taskChanges: { summary?: string; diff: DiffEntry[] } | null; pointers: Pointer[];
   onPoint: (p: Pointer) => void; onAct: (action: string, body: Record<string, unknown>, done: string) => Promise<boolean>; onReload: () => void;
+  onAsk: (text: string) => void; onSettled: () => void;
 }) {
   const [tab, setTab] = useState<CanvasTab>("preview");
   const [diff, setDiff] = useState<DiffEntry[] | null>(null);
@@ -613,6 +618,15 @@ function Canvas({ visible, detail, error, openItem, roles, taskChanges, pointers
   const latest = detail?.latest;
   const live = detail?.live;
   const checks = detail?.checks;
+  const review = detail?.review ?? null;
+  const reviewing = latest?.state === "in_review";
+
+  // While agents review, refresh every 3 s; when they finish, show the result and refresh the navigator.
+  const wasReviewing = useRef(false);
+  useEffect(() => {
+    if (reviewing) { wasReviewing.current = true; const t = setInterval(onReload, 3000); return () => clearInterval(t); }
+    if (wasReviewing.current) { wasReviewing.current = false; setTab("review"); onSettled(); }
+  }, [reviewing]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { setDiff(null); }, [latest?.id, live?.id]);
   useEffect(() => {
@@ -650,9 +664,11 @@ function Canvas({ visible, detail, error, openItem, roles, taskChanges, pointers
         {item && <Badge state={state} live={!!live} />}
       </div>
       <nav className="ctabs" role="tablist">
-        {(["preview", "blocks", "changes", "checks", "json", "history"] as CanvasTab[]).map((t) => (
+        {(["preview", "review", "brief", "blocks", "changes", "checks", "json", "history"] as CanvasTab[]).map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
-            {{ preview: "Preview", blocks: "Zones and blocks", changes: "Changes", checks: "Checks", json: "JSON", history: "History" }[t]}
+            {{ preview: "Preview", review: "AI review", brief: "Brief", blocks: "Zones and blocks", changes: "Changes", checks: "Checks", json: "JSON", history: "History" }[t]}
+            {t === "review" && reviewDot(review, latest?.id)}
+            {t === "brief" && review?.briefMissing?.length ? <em className="cnt warn">!</em> : null}
             {t === "checks" && checks ? <em className={checks.errors ? "cnt err" : checks.warnings ? "cnt warn" : "cnt"}>{checks.errors || checks.warnings || "✓"}</em> : null}
             {t === "changes" && changes?.length ? <em className="cnt">{changes.length}</em> : null}
           </button>
@@ -668,6 +684,8 @@ function Canvas({ visible, detail, error, openItem, roles, taskChanges, pointers
           : latest?.id === live.id && !taskChanges ? <p className="pad muted">The latest version is the live one. Nothing pending.</p>
           : <Changes data={changes ? { summary: taskChanges?.summary ?? `v${live.versionNo} (live) → v${latest?.versionNo}`, diff: changes } : null} />
         )}
+        {detail && tab === "review" && <ReviewPanel status={review} latestNo={latest?.versionNo} />}
+        {detail && tab === "brief" && <BriefView status={review} />}
         {detail && tab === "checks" && <ChecksView data={checks ?? null} />}
         {detail && tab === "json" && <CopyBlock text={JSON.stringify({ fields: detail.fields, meta: detail.meta }, null, 2)} />}
         {detail && tab === "history" && (
@@ -690,13 +708,24 @@ function Canvas({ visible, detail, error, openItem, roles, taskChanges, pointers
       </div>
       {item && (
         <div className="acts">
-          {isAuthor && (state === "draft" || state === "rejected") && (
-            <ConfirmButton primary label="Submit for review" confirm={`Submit v${latest?.versionNo} for review?`}
-              onYes={() => onAct("submit", { item: item.id }, "Submitted for review. AI agents check it first.")} />
+          {isAuthor && (state === "draft" || state === "rejected") && review?.briefMissing?.length ? (
+            <button className="btn pri" onClick={() => onAsk(`Help me write the brief for ${item.url ?? item.name}: ask me only what you can't tell from the page, then save it with set_brief.`)}>
+              Write the brief
+            </button>
+          ) : isAuthor && (state === "draft" || state === "rejected") && (
+            <ConfirmButton primary label="Submit for AI review" confirm={`Submit v${latest?.versionNo}? AI agents check it first.`}
+              onYes={async () => { const ok = await onAct("submit", { item: item.id }, "Submitted. AI agents are reviewing it now."); if (ok) setTab("review"); return ok; }} />
           )}
-          {isAuthor && state === "pending_approval" && (
+          {isAuthor && state === "returned" && (
+            <button className="btn pri" onClick={() => onAsk(`The AI Agent returned ${item.url ?? item.name} v${latest?.versionNo}. Read get_review, fix every failed check (ask me if a fix needs my input, e.g. a missing source), then submit it again.`)}>
+              Fix with AI
+            </button>
+          )}
+          {isAuthor && (state === "pending_approval" || state === "in_review") && (
             <ConfirmButton label="Withdraw" confirm="Pull it back to draft?" onYes={() => onAct("withdraw", { item: item.id }, "Withdrawn to draft.")} />
           )}
+          {state === "in_review" && <span className="meta"><span className="spin" /> AI agents reviewing v{latest?.versionNo}…</span>}
+          {state === "pending_approval" && <span className="meta">Waiting for an Approver</span>}
           {isApprover && !!live && (
             <ConfirmButton danger label="Unpublish" confirm={`Take ${item.url ?? item.name} down?`} onYes={() => onAct("unpublish", { item: item.id }, "Unpublished.")} />
           )}
@@ -849,8 +878,8 @@ function ConfirmButton({ label, confirm, onYes, primary, danger }: { label: stri
 // Approver: a review screen, not a conversation.
 // ------------------------------------------------------------------------------------------------------------------
 
-function Approver({ site, queue, onAct, onAskAi }: {
-  site: string; queue: any[]; onAct: (action: string, body: Record<string, unknown>, done: string) => Promise<boolean>; onAskAi: (item: string) => void;
+function Approver({ site, queue, spots, onAct, onAskAi }: {
+  site: string; queue: any[]; spots: any | null; onAct: (action: string, body: Record<string, unknown>, done: string) => Promise<boolean>; onAskAi: (item: string) => void;
 }) {
   const [sel, setSel] = useState<string | null>(null);
   const [review, setReview] = useState<any>(null);
@@ -884,10 +913,12 @@ function Approver({ site, queue, onAct, onAskAi }: {
           {queue.length === 0 && <p className="note">Nothing waiting. AI agents approve routine changes; only what needs a person lands here.</p>}
           {queue.map((q) => (
             <button key={q.version.id} className={`node ${current?.version.id === q.version.id ? "on" : ""}`} onClick={() => setSel(q.item.id)}>
-              <span>{q.item.name}<span className="r">{q.item.url ?? q.item.path} · v{q.version.versionNo} · {q.submittedBy} · {Math.round(q.ageHours)}h</span></span>
+              <span>{q.item.name}<span className="r">{q.item.url ?? q.item.path} · v{q.version.versionNo} · {Math.round(q.ageHours)}h</span>
+                {q.whyHere && <span className="r why-r">{shortWhy(q.whyHere)}</span>}</span>
               <span className={`badge risk-${q.risk}`}>{q.risk}</span>
             </button>
           ))}
+          {spots && <SpotCheckList spots={spots} onAct={onAct} />}
         </div>
       </section>
       <section className="pane">
@@ -898,10 +929,13 @@ function Approver({ site, queue, onAct, onAskAi }: {
               <div className="meta">{current.item.url ?? current.item.path} · v{current.version.versionNo} · submitted by {current.submittedBy}
                 {current.usedOnLivePages ? ` · used on ${current.usedOnLivePages} live page(s)` : ""}</div>
               {current.version.submitNote && <p className="quote">“{current.version.submitNote}”</p>}
+              {current.whyHere && <div className="why"><b>Why it's here:</b> {current.whyHere}.</div>}
+              {current.agentReview && <DimensionSummary review={current.agentReview} />}
               {err && <p className="error">{err}</p>}
               {!review && !err && <p className="muted">Loading the submission…</p>}
               {review && (
                 <>
+                  <h4>Draft checks</h4>
                   <div className="scores">
                     {byCheck.length === 0 && <div className="sc"><small>Checks</small><b>✓</b><small>All checks pass</small></div>}
                     {byCheck.map(([check, g]) => (
@@ -929,7 +963,7 @@ function Approver({ site, queue, onAct, onAskAi }: {
                   )}
                   <textarea className="note-in" placeholder="Note to the author (required to request changes)" aria-label="Note to the author" value={note} onChange={(e) => setNote(e.target.value)} />
                   <div className="acts flat">
-                    <ConfirmButton primary label="Approve and publish" confirm="Approve and publish now?"
+                    <ConfirmButton primary label={`Approve and publish v${current.version.versionNo}`} confirm={`Approve and publish v${current.version.versionNo} now? The approval applies to this exact version.`}
                       onYes={() => onAct("approve", { version: current.version.id, comment: note, publishNow: true }, "Approved and published.")} />
                     {note.trim()
                       ? <ConfirmButton label="Request changes" confirm="Send it back with your note?" onYes={() => onAct("reject", { version: current.version.id, reason: note }, "Sent back to the author.")} />
@@ -943,6 +977,159 @@ function Approver({ site, queue, onAct, onAskAi }: {
           )}
         </div>
       </section>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// AI review: the agents' verdict, every sub-check with its evidence, and the brief it was scored against.
+// ------------------------------------------------------------------------------------------------------------------
+
+const DIM_NAMES: Record<string, [string, string]> = {
+  intent: ["Intent", "Does it do what the author asked?"],
+  brand: ["Brand", "Does it sound like us?"],
+  policy: ["Policy", "Is it correct and safe to say?"],
+  ui: ["UI", "Does it render and work properly?"],
+};
+
+function reviewDot(status: ReviewStatus | null, latestId?: string) {
+  const r = status?.latest;
+  if (!r || r.versionId !== latestId) return null;
+  const cls = r.status === "running" ? "warn" : r.outcome === "returned" ? "err" : r.outcome === "awaiting_approval" ? "warn" : "";
+  return <i className={`dot-s ${cls}`} aria-hidden="true" />;
+}
+
+function shortWhy(why: string) { return why.split(":")[0].replace(/, and new URLs.*$/, ""); }
+
+function verdictOf(status: ReviewStatus): { cls: string; title: string; text: string } {
+  const r = status.latest!;
+  if (status.state === "in_review" || r.status === "running")
+    return { cls: "v-run", title: `AI review running on v${r.versionNo}`, text: "Intent first. Brand, policy and UI run in parallel once intent passes." };
+  if (r.outcome === "returned") {
+    const n = r.dimensions.reduce((a, d) => a + d.checks.filter((c) => !c.passed).length + (d.score != null && d.threshold != null && d.score < d.threshold && !d.skipped ? 1 : 0), 0);
+    return { cls: "v-ret", title: "Returned (by AI Agent)", text: `${r.reason ?? `${n} problem(s)`}. Fix them, then submit again; the agents re-run on the new version.` };
+  }
+  if (r.outcome === "awaiting_approval") return { cls: "v-await", title: "Passed · waiting for an Approver", text: `${r.reason ?? ""}.` };
+  if (r.outcome === "superseded") return { cls: "v-await", title: "Result discarded", text: r.reason ?? "The version changed while it was reviewed." };
+  if (r.status === "failed") return { cls: "v-await", title: "Review failed", text: `${r.reason ?? ""} It will run again.` };
+  return { cls: "v-ok", title: `Auto-approved by AI Agent · v${r.versionNo}`, text: "Every sub-check passed and this content needs no sign-off." };
+}
+
+function ReviewPanel({ status, latestNo }: { status: ReviewStatus | null; latestNo?: number }) {
+  if (!status) return <p className="pad muted">AI review results appear here once the draft is submitted.</p>;
+  const r = status.latest;
+  if (!r) return (
+    <div className="pad">
+      <p className="muted">{status.reviewEnabled ? `No AI review yet for v${latestNo}. Submit it and four agents check intent, brand, policy and UI.` : "AI review is off for this site; submissions go straight to an Approver."}</p>
+      <p className="small muted">{status.nextStep}</p>
+    </div>
+  );
+  const v = verdictOf(status);
+  return (
+    <div className="rv pad">
+      {!r.current && r.outcome !== "superseded" && (
+        <div className="verdict v-await"><b>This review was for v{r.versionNo}</b><span>The draft has changed since (now v{latestNo}). Any edit needs a new review, so submit again.</span></div>
+      )}
+      <div className={`verdict ${v.cls}`}><b>{v.cls === "v-run" && <span className="spin" />} {v.title}</b><span>{v.text}</span></div>
+      <div className="flow">
+        {r.dimensions.map((d, i) => (
+          <span key={d.dimension}>{i === 1 ? " → " : i > 1 ? " · " : ""}<em className={d.skipped ? "" : d.error ? "run" : d.passed ? "ok" : "bad"}>{DIM_NAMES[d.dimension]?.[0] ?? d.dimension}</em></span>
+        ))}
+      </div>
+      {r.dimensions.map((d) => <Dimension key={d.dimension} d={d} />)}
+      <p className="small muted">Bound to v{r.versionNo} · hash <code>{r.reviewHash.slice(0, 10)}</code>{r.model ? ` · ${r.model}` : ""}. The scorer saw only the brief and the draft.</p>
+      {status.history.length > 0 && (
+        <details><summary>Earlier reviews of this version ({status.history.length})</summary>
+          <ul className="plain">{status.history.map((h) => <li key={h.runId}>{new Date(h.startedAt).toLocaleString()} · {h.outcome.replace(/_/g, " ")}{h.reason ? ` · ${h.reason}` : ""}</li>)}</ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function Dimension({ d }: { d: DimensionView }) {
+  const [name, q] = DIM_NAMES[d.dimension] ?? [d.dimension, ""];
+  const below = d.score != null && d.threshold != null && d.score < d.threshold;
+  return (
+    <section className={`dim ${d.skipped ? "wait" : ""}`}>
+      <header>
+        <div><h4>{name}</h4><small>{q}</small></div>
+        <div className="sc">
+          {d.skipped ? <small>Skipped: intent failed</small>
+            : d.error ? <small className="warn-t">Scorer unavailable</small>
+            : d.score != null ? <><b className={d.passed ? "ok-t" : "bad-t"}>{d.score}</b><small>threshold {d.threshold}{below ? " · too low" : ""}</small></>
+            : <><b className={d.passed ? "ok-t" : "bad-t"}>{d.checks.filter((c) => c.passed).length}/{d.checks.length}</b><small>rules · run as code</small></>}
+        </div>
+      </header>
+      {d.error && <div className="chk warn"><span className="ic">!</span><div>{d.error}<small>A person will check this instead.</small></div></div>}
+      {d.checks.map((c, i) => (
+        <div key={i} className={`chk ${c.passed ? "ok" : "bad"}`}>
+          <span className="ic">{c.passed ? "✓" : "✕"}</span>
+          <div>{c.name}<small>{c.evidence}{c.source ? ` · source: ${c.source}` : ""}{c.path ? <> · <code>{c.path}</code></> : null}</small></div>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+function DimensionSummary({ review }: { review: ReviewView }) {
+  return (
+    <div className="scores">
+      {review.dimensions.map((d) => (
+        <div key={d.dimension} className={`sc ${!d.passed && !d.error ? "low" : ""}`}>
+          <small>{DIM_NAMES[d.dimension]?.[0] ?? d.dimension}</small>
+          <b>{d.error ? "–" : d.score ?? `${d.checks.filter((c) => c.passed).length}/${d.checks.length}`}</b>
+          <small>{d.error ? "scorer unavailable" : d.passed ? (d.threshold != null ? `passed · threshold ${d.threshold}` : "rules pass") : "failed"}</small>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function BriefView({ status }: { status: ReviewStatus | null }) {
+  const b = status?.brief ?? {};
+  const rows: Array<[string, React.ReactNode]> = [
+    ["Audience", b.audience], ["Purpose", b.purpose],
+    ["Key points", b.key_points?.length ? <ul>{b.key_points.map((k, i) => <li key={i}>{k}</li>)}</ul> : null],
+    ["Call to action", b.call_to_action], ["Length and format", b.length_and_format],
+    ["Source documents", b.sources?.length ? <ul>{b.sources.map((k, i) => <li key={i}><code>{k}</code></li>)}</ul> : null],
+    ["Embargo until", b.embargo_until ? new Date(b.embargo_until).toLocaleString() : null],
+    ["Expires", b.expires_at ? new Date(b.expires_at).toLocaleString() : null],
+  ];
+  return (
+    <div className="brief pad">
+      {status?.briefMissing?.length ? <p className="warn-t">AI review needs: {status.briefMissing.join("; ")}.</p> : null}
+      <dl>{rows.map(([k, v]) => <Fragment key={k}><dt>{k}</dt><dd>{v || <span className="muted">Not set</span>}</dd></Fragment>)}</dl>
+      <p className="small muted">The intent agent scores the draft against this. It's versioned with the content. Ask in chat to change it.</p>
+    </div>
+  );
+}
+
+function SpotCheckList({ spots, onAct }: { spots: any; onAct: (action: string, body: Record<string, unknown>, done: string) => Promise<boolean> }) {
+  const [note, setNote] = useState<Record<string, string>>({});
+  const open: any[] = spots.open ?? [];
+  const recent: any[] = (spots.recentAutoApproved ?? []).filter((r: any) => !open.some((o) => o.review.runId === r.review.runId)).slice(0, 8);
+  return (
+    <div className="spots">
+      <div className="grp">Spot checks {open.length > 0 && <span className="badge b-review">{open.length}</span>}
+        {spots.disagreementRate != null && <span className="muted small"> · disagree {Math.round(spots.disagreementRate * 100)}% of {spots.agreed + spots.disagreed}</span>}</div>
+      {open.length === 0 && <p className="note">No auto-approvals picked for checking right now.</p>}
+      {open.map((o: any) => (
+        <div key={o.review.runId} className="spot">
+          <b>{o.item.name}</b> <span className="muted small">{o.item.url ?? o.item.path} · v{o.versionNo}</span>
+          <input aria-label="What did the agents miss?" placeholder="If you disagree: what did the agents miss?" value={note[o.review.runId] ?? ""}
+            onChange={(e) => setNote((n) => ({ ...n, [o.review.runId]: e.target.value }))} />
+          <span className="acts flat">
+            <button className="btn ghost" onClick={() => onAct("spot_check", { review: o.review.runId, verdict: "agree" }, "Thanks: agreement recorded.")}>Agree</button>
+            <button className="btn ghost" disabled={!note[o.review.runId]?.trim()} title="Write what they missed first"
+              onClick={() => onAct("spot_check", { review: o.review.runId, verdict: "disagree", note: note[o.review.runId] }, "Disagreement recorded. Unpublish or roll back separately if it's wrong live.")}>Disagree</button>
+          </span>
+        </div>
+      ))}
+      {recent.length > 0 && <>
+        <div className="grp">Auto-approved by AI Agent</div>
+        <ul className="plain small">{recent.map((r: any) => <li key={r.review.runId}>{r.item.name} <span className="muted">v{r.versionNo} · {new Date(r.review.finishedAt ?? r.review.startedAt).toLocaleString()}</span></li>)}</ul>
+      </>}
     </div>
   );
 }

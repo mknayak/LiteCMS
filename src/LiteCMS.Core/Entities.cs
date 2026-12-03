@@ -72,7 +72,12 @@ public sealed class Item
     public Item Clone() => (Item)MemberwiseClone();
 }
 
-public enum VersionState { Draft, PendingApproval, Approved, Published, Archived }
+/// <summary>
+/// Draft → InReview (AI agents score it) → Returned (failed a check; the author's next edit starts a new version),
+/// or PendingApproval (needs an Approver: manual-approval list, or a scorer was unavailable), or Approved (auto-approved).
+/// Without agent review, Draft → PendingApproval directly.
+/// </summary>
+public enum VersionState { Draft, PendingApproval, Approved, Published, Archived, InReview, Returned }
 
 public sealed class ItemVersion
 {
@@ -97,6 +102,8 @@ public sealed class ItemVersion
     public DateTimeOffset? PublishAt { get; set; }
     public DateTimeOffset? UnpublishAt { get; set; }
     public string? ApprovedBy { get; set; }
+    /// <summary>The author's brief as JSON (audience, purpose, key points, call to action, sources, dates). Intent is scored against it.</summary>
+    public string Brief { get; set; } = "{}";
     public ItemVersion Clone() => (ItemVersion)MemberwiseClone();
 }
 
@@ -456,10 +463,12 @@ public static class WebhookEvents
     public const string VersionSubmitted = "version.submitted";
     public const string VersionApproved = "version.approved";
     public const string VersionRejected = "version.rejected";
+    public const string VersionReturned = "version.returned";
+    public const string VersionAutoApproved = "version.auto_approved";
     public const string SchemaPromoted = "schema.promoted";
     public const string Ping = "ping";
     public static readonly IReadOnlyList<string> All =
-        [SitePublished, ItemPublished, ItemUnpublished, VersionSubmitted, VersionApproved, VersionRejected, SchemaPromoted];
+        [SitePublished, ItemPublished, ItemUnpublished, VersionSubmitted, VersionApproved, VersionRejected, VersionReturned, VersionAutoApproved, SchemaPromoted];
 }
 
 /// <summary>An HTTPS endpoint told about events on one site. Payloads are signed with HMAC-SHA256 using its secret.</summary>
@@ -495,4 +504,48 @@ public sealed class WebhookDelivery
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? DeliveredAt { get; set; }
     public WebhookDelivery Clone() => (WebhookDelivery)MemberwiseClone();
+}
+
+// ---------- Agent review ----------
+
+/// <summary>The identity that auto-approves and returns drafts. Not a sign-in account; it appears in events and the audit log.</summary>
+public static class ReviewActors
+{
+    public const string AiAgentUserId = "ai-agent";
+    public const string AiAgentName = "AI Agent";
+    public const string Agent = "litecms-review";
+}
+
+public enum ReviewStatus { Running, Completed, Failed }
+
+/// <summary>What the review decided for the version.</summary>
+public enum ReviewOutcome { Pending, AutoApproved, AwaitingApproval, Returned, Superseded }
+
+/// <summary>One agent review of one exact version (bound by <see cref="ReviewHash"/>: content plus brief).</summary>
+public sealed class ReviewRun
+{
+    public string Id { get; set; } = Ids.New("rev");
+    public string VersionId { get; set; } = "";
+    public string ItemId { get; set; } = "";
+    public string SiteId { get; set; } = "";
+    public int VersionNo { get; set; }
+    /// <summary>Hash of the version's content and brief when the review started. A pass applies to this hash only.</summary>
+    public string ReviewHash { get; set; } = "";
+    public ReviewStatus Status { get; set; } = ReviewStatus.Running;
+    public ReviewOutcome Outcome { get; set; } = ReviewOutcome.Pending;
+    /// <summary>Why it went to an Approver, or a one-line summary of why it was returned.</summary>
+    public string? Reason { get; set; }
+    /// <summary>Dimension results as JSON: [{ dimension, passed, score, threshold, skipped, error, checks: [...] }].</summary>
+    public string Dimensions { get; set; } = "[]";
+    public string? Model { get; set; }
+    public DateTimeOffset StartedAt { get; set; }
+    public DateTimeOffset? FinishedAt { get; set; }
+    /// <summary>Picked at random from auto-approved drafts for a person to confirm.</summary>
+    public bool SpotCheck { get; set; }
+    /// <summary>agree or disagree, once a person has looked.</summary>
+    public string? SpotCheckVerdict { get; set; }
+    public string? SpotCheckBy { get; set; }
+    public string? SpotCheckNote { get; set; }
+    public DateTimeOffset? SpotCheckAt { get; set; }
+    public ReviewRun Clone() => (ReviewRun)MemberwiseClone();
 }

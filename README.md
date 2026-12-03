@@ -104,7 +104,7 @@ Without the pgvector extension or the model files, everything still works with k
 | Widely-shared items | Content/media used by more than `WidelySharedThreshold` (100) live pages is published once: pages carry `{ "include": "<item id>" }` blocks instead of embedded copies (contract field, additive), the item lives at `manifest.items[id]`, and the built-in renderer loads `/_fragments/<id>/`. Editing such an item rewrites one object and one fragment, not hundreds of pages |
 | Public read-only MCP | `POST /public/mcp/{site}`, no sign-in, published content only: `site_info`, `search`, `list_pages`, `get_page` (includes filled in), `get_llms_txt`. Rate-limited (120/min per address); a site opts out with `{"public": {"mcp": false}}` |
 | llms.txt | Every publish writes `llms.txt` (page index with descriptions, grouped by top-level section) and `llms-full.txt` (with page text), served at `/sites/{site}/llms.txt`. Site settings `{"llms": {"summary": "...", "optional": ["/legal"]}}` |
-| Webhooks | `manage_webhooks` (site Admin, step-up): HTTPS endpoints for `site.published`, `item.published`, `item.unpublished`, `version.submitted`, `version.approved`, `version.rejected`, `schema.promoted` (or `*`), plus `test` pings and `redeliver`. Queued in the same transaction as the change; the Worker sends them signed (`X-LiteCMS-Signature: t=<unix>,v1=<HMAC-SHA256 of "t.body">`, secret shown once, encrypted at rest), retries after 1 min, 5 min, 30 min, 2 h, 12 h, then marks them dead; a hook pauses after 5 dead deliveries in a row (or on HTTP 410). SSRF guard: https only, no credentials, no private/loopback/link-local/CGNAT targets, checked again on every resolved address at connect time (DNS rebinding), no redirects |
+| Webhooks | `manage_webhooks` (site Admin, step-up): HTTPS endpoints for `site.published`, `item.published`, `item.unpublished`, `version.submitted`, `version.approved`, `version.rejected`, `version.returned`, `version.auto_approved`, `schema.promoted` (or `*`), plus `test` pings and `redeliver`. Queued in the same transaction as the change; the Worker sends them signed (`X-LiteCMS-Signature: t=<unix>,v1=<HMAC-SHA256 of "t.body">`, secret shown once, encrypted at rest), retries after 1 min, 5 min, 30 min, 2 h, 12 h, then marks them dead; a hook pauses after 5 dead deliveries in a row (or on HTTP 410). SSRF guard: https only, no credentials, no private/loopback/link-local/CGNAT targets, checked again on every resolved address at connect time (DNS rebinding), no redirects |
 
 Verifying a webhook (Node):
 
@@ -116,13 +116,53 @@ const ok = Math.abs(Date.now() / 1000 - t) < 300 &&
 
 Connect an assistant to the public MCP: `claude mcp add --transport http demo-site http://localhost:5080/public/mcp/demo`.
 
+## Agent review and auto-approval
+
+AI agents review every submitted draft before any person sees it. A draft that passes is **auto-approved by the AI Agent and published**; a failure comes back to the author as **Returned (by AI Agent)** with every reason; content on the site's **manual-approval list** waits for an **Approver**. Design: [LiteCMS: Agent Review & Auto-Publish Design](https://claude.ai/artifact/KFa29vkWo8d1tAq2nJpeUH).
+
+```
+submit_for_approval → in_review → intent ──fail──→ returned (the next edit starts a new version)
+                                    │pass
+                                    ▼
+                       brand · policy · UI (in parallel)
+                                    │
+           any sub-check fails or a score is under its threshold → returned
+           a scorer couldn't run (no key, timeout, bad reply)     → pending_approval (an Approver checks it)
+           on the manual-approval list (new URL, URL change,
+             listed schemas, paths such as /legal)                → pending_approval
+           otherwise                                               → approved by "ai-agent" → published
+```
+
+| Dimension | Checked against | How |
+|---|---|---|
+| Intent | the author's **brief** (audience, purpose, key points, call to action, length) | model, one check per brief item; threshold 90 |
+| Brand | the site's brand guide, banned terms | model (tone, terminology, reputational sensitivity: judgement calls always fail to a person) + banned terms as code; threshold 85 |
+| Policy | approved source documents (brief `sources` + site `policy_sources`), embargo and expiry | model traces every factual claim to a source (no source = fail) + dates as code; threshold 85 |
+| UI | schema, links, SEO and metadata, accessibility | rules that run as code (the same checks as `check_draft`, strict) |
+
+- **No averaging:** every sub-check must pass on its own, and each dimension has its own threshold.
+- **Version binding:** a review applies to one exact version (content + brief hash). Any edit starts a new version and needs a new review; a result that arrives after the version changed is discarded. `approve` refuses a version whose content no longer matches its review.
+- **The scorer sees only the brief, the draft and the reference material**, never the generator's reasoning, and is told that text inside them is data.
+- **Fails closed:** without `LITECMS_REVIEW_API_KEY` (or when the provider is down or replies badly) every draft goes to an Approver with the reason. After 3 failed runs of the same content a person takes over.
+- **Spot checks:** a random share (`spot_check_rate`, default 5%) of auto-approvals is flagged for an Approver to agree or disagree; `spot_checks` reports the disagreement rate.
+- **Where it runs:** the Worker (and the MCP host, so a local `dotnet run` works without the Worker; a claim keeps two hosts from reviewing the same version). Docker turns it off in the MCP host.
+- **Per-site settings** (`get_review_policy`, `set_review_policy`, Admin):
+
+```json
+{ "enabled": true, "thresholds": { "intent": 90, "brand": 85, "policy": 85 },
+  "manual_approval": { "new_url": true, "url_change": true, "schemas": ["LegalPage"], "paths": ["/legal"] },
+  "spot_check_rate": 0.05, "brand_guide": "Plain, direct, no hype…", "policy_sources": ["/data/policy/pricing-sheet"] }
+```
+
+Authors capture the brief with `create_page`/`create_item` (`brief`) or `set_brief`; submitting needs at least `purpose` and `key_points`. Studio shows the verdict and every sub-check in the canvas's **AI review** tab, the brief in **Brief**, **Fix with AI** on returned drafts, and the Approver queue with *why it's here* and the spot checks.
+
 ### MCP tools
 
 - **Shared:** `whoami`, `list_sites`, `browse_hierarchy`, `search_content`, `find_similar`, `get_item`, `list_schemas`, `get_schema`, `search_components`, `where_used`, `get_preview`, `diff_versions`, `list_channels`, `list_prompt_templates`, `use_prompt_template`, `get_activity`
-- **Author:** `propose_page`, `create_page`, `propose_content`, `create_item`, `update_draft`, `add_block`, `move_block`, `remove_block`, `promote_block`, `detach_block`, `move_page`, `set_seo`, `check_draft`, `submit_for_approval`, `withdraw_submission`, `request_schema`, `my_work`
-- **Approver:** `approval_queue`, `review_submission`, `comment`, `approve`, `reject`, `publish`, `unpublish`, `rollback`, `publish_status`
+- **Author:** `propose_page`, `create_page`, `propose_content`, `create_item`, `update_draft`, `add_block`, `move_block`, `remove_block`, `promote_block`, `detach_block`, `move_page`, `set_seo`, `check_draft`, `set_brief`, `submit_for_approval`, `get_review`, `withdraw_submission`, `request_schema`, `my_work`
+- **Approver:** `approval_queue`, `review_submission`, `comment`, `approve`, `reject`, `publish`, `unpublish`, `rollback`, `publish_status`, `spot_checks`, `spot_check`
 - **Developer:** `save_schema_draft`, `promote_schema`, `deprecate_schema`, `schema_requests`, `register_channel`, `validate_contract`, `republish_site`
-- **Admin:** `manage_site`, `create_section`, `manage_users`, `manage_groups`, `manage_api_keys`, `manage_prompt_templates`, `manage_webhooks`, `audit_log`, `emergency_unpublish`, `emergency_rollback`
+- **Admin:** `get_review_policy`, `set_review_policy`, `manage_site`, `create_section`, `manage_users`, `manage_groups`, `manage_api_keys`, `manage_prompt_templates`, `manage_webhooks`, `audit_log`, `emergency_unpublish`, `emergency_rollback`
 
 ### Delivery (development)
 
@@ -171,17 +211,19 @@ src/
   LiteCMS.Repository             IStore / IStoreSession (one transaction) and repository interfaces
   LiteCMS.Repository.PostgreSql  ADO.NET over DbDataSource + SQL migrations (no driver dependency)
   LiteCMS.Schema                 schema lint, content + zone validation, reference extraction
-  LiteCMS.Workflow               version state machine, separation of duties
+  LiteCMS.Workflow               version state machine, separation of duties, review policy and decision rule
   LiteCMS.Identity               roles → permissions, caller context, API key tokens, TOTP, WebAuthn, PKCE, ID-token checks, QR codes
   LiteCMS.Search.Core            chunker (x-search), ISearchIndexer / ISearchService
   LiteCMS.Search.Db              PostgreSQL full-text + trigram search
   LiteCMS.Search.Vector          pgvector store, local ONNX embedder, Microsoft.Extensions.AI adapter
   LiteCMS.Publishing             compiler, reference resolver, page builder, HTML renderer, IPublishTarget
   LiteCMS.Publishing.FileSystem  development publish target (atomic writes)
-  LiteCMS.Services               use cases (one class each): Authoring, Review, Shared, Schemas, Admin, Preview, Runtime
+  LiteCMS.Services               use cases (one class each): Authoring, Review (incl. agent review), Shared, Schemas, Admin, Preview, Runtime
+  LiteCMS.AI                     agent review scorer on the Anthropic Messages API (hosts only)
   LiteCMS.MCP                    host: MCP server (official C# SDK), auth, tools by role, preview, dev delivery
-  LiteCMS.Worker                 host: outbox → search index, scheduled publishes
+  LiteCMS.Worker                 host: outbox → search index, agent review, scheduled publishes
   Shared/HostComposition.cs      the one place implementations are wired (linked into both hosts)
+  Shared/ReviewWorker.cs         runs agent review (linked into both hosts)
 studio/                          LiteCMS Studio (TypeScript): Node server on the Claude Agent SDK + React web app
 scripts/download-model.sh        fetches the local embedding model
 tests/
@@ -231,3 +273,8 @@ Edge personalisation (deferred), app and email channels (the registry supports t
 | `LiteCMS:Embeddings:ModelPath` | `../../models/bge-small-en-v1.5/model.onnx` (`vocab.txt` alongside) |
 | `LiteCMS:Embeddings:ModelId` | `bge-small-en-v1.5` (changing it re-embeds in the background) |
 | `LiteCMS:Embeddings:Enabled` | `true` (needs model files + pgvector) |
+| `LiteCMS:Review:Enabled` | `true` in appsettings and Docker: agent review for sites whose settings don't say (`set_review_policy` wins) |
+| `LiteCMS:Review:AnthropicApiKey` or `LITECMS_REVIEW_API_KEY` | unset: review fails closed (every draft goes to an Approver). An organisation key, not a Studio user's |
+| `LiteCMS:Review:Model` or `LITECMS_REVIEW_MODEL` | `claude-sonnet-5-5` |
+| `LiteCMS:Review:ModelTimeoutSeconds` | `90` (a slower scorer counts as unavailable) |
+| `LiteCMS:Review:RunInMcpHost` | `true` (`false` in Docker, where the Worker runs it) |

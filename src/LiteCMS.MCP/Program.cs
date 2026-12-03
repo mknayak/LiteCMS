@@ -17,6 +17,9 @@ using ModelContextProtocol.Server;
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddLiteCms(builder.Configuration);
 builder.Services.AddLiteCmsAuth(builder.Configuration);
+// Agent review also runs here so a local `dotnet run` gives results without the Worker (claims keep the two from doubling up).
+if (!string.Equals(builder.Configuration["LiteCMS:Review:RunInMcpHost"], "false", StringComparison.OrdinalIgnoreCase))
+    builder.Services.AddHostedService<LiteCMS.Hosting.ReviewWorker>();
 builder.Services.AddHttpContextAccessor();
 // Sign-in endpoints: 30 requests a minute per client address.
 builder.Services.AddRateLimiter(o =>
