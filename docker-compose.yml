@@ -1,0 +1,96 @@
+# Development: `docker compose up -d` starts only Postgres; run the hosts with `dotnet run` / `npm run dev`.
+# Everything in Docker: `docker compose --profile apps up -d --build` (see README, "Run in Docker").
+name: litecms
+
+x-dotnet-env: &dotnet-env
+  ConnectionStrings__LiteCMS: Host=postgres;Port=5432;Database=litecms;Username=litecms;Password=${POSTGRES_PASSWORD:-litecms}
+  # Where browsers reach LiteCMS: preview links, OAuth issuer, passkeys (bound to this host).
+  LiteCMS__AuthoringBaseUrl: ${LITECMS_PUBLIC_URL:-http://localhost:5080}
+  LiteCMS__Auth__Issuer: ${LITECMS_PUBLIC_URL:-http://localhost:5080}
+  LiteCMS__PublicBaseUrl: ${LITECMS_SITE_URL:-http://localhost:5080/sites/demo}
+  LiteCMS__PreviewSigningKey: ${LITECMS_PREVIEW_KEY:-dev-only-change-me}
+  LiteCMS__Auth__AllowPersonalApiKeys: ${LITECMS_ALLOW_PERSONAL_KEYS:-false}
+  LiteCMS__Smtp__Host: ${SMTP_HOST:-}
+  LiteCMS__Smtp__Port: ${SMTP_PORT:-587}
+  LiteCMS__Smtp__Username: ${SMTP_USERNAME:-}
+  LiteCMS__Smtp__Password: ${SMTP_PASSWORD:-}
+  LiteCMS__Smtp__From: ${SMTP_FROM:-litecms@localhost}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16   # PostgreSQL 16 + pgvector for semantic search
+    environment:
+      POSTGRES_USER: litecms
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-litecms}
+      POSTGRES_DB: litecms
+    ports:
+      - "5432:5432"
+    volumes:
+      - litecms-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litecms -d litecms"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  mcp:
+    profiles: [apps]
+    build: { context: ., dockerfile: docker/dotnet.Dockerfile, args: { APP: LiteCMS.MCP } }
+    image: litecms-mcp
+    environment:
+      <<: *dotnet-env
+      Urls: http://+:5080
+    ports:
+      - "5080:5080"
+    volumes:
+      # The same folders `dotnet run` uses, so local and Docker runs share keys and published output.
+      - ./published:/data/published
+      - ./.keys:/data/keys          # keep it: decrypts authenticator and webhook secrets stored in the database
+      - ./models:/models:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      # No curl in the runtime image; bash's /dev/tcp is enough for /healthz.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5080 && printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ok <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    profiles: [apps]
+    build: { context: ., dockerfile: docker/dotnet.Dockerfile, args: { APP: LiteCMS.Worker } }
+    image: litecms-worker
+    environment:
+      <<: *dotnet-env
+    volumes:
+      # The same folders `dotnet run` uses, so local and Docker runs share keys and published output.
+      - ./published:/data/published
+      - ./.keys:/data/keys          # keep it: decrypts authenticator and webhook secrets stored in the database
+      - ./models:/models:ro
+    depends_on:
+      mcp: { condition: service_healthy }   # the MCP host applies migrations on start
+    restart: unless-stopped
+
+  studio:
+    profiles: [apps]
+    build: { context: ./studio }
+    image: litecms-studio
+    environment:
+      LITECMS_MCP_URL: ${LITECMS_PUBLIC_URL:-http://localhost:5080}/mcp
+      LITECMS_INTERNAL_URL: http://mcp:5080
+      STUDIO_PUBLIC_URL: ${STUDIO_PUBLIC_URL:-http://localhost:5090}
+      STUDIO_SECRET: ${STUDIO_SECRET:-}   # required: set it in .env (see .env.example)
+      STUDIO_MODEL: ${STUDIO_MODEL:-claude-sonnet-5-5}
+      STUDIO_ALLOW_API_KEY: ${STUDIO_ALLOW_API_KEY:-false}
+    ports:
+      - "5090:5090"
+    volumes:
+      - ./studio/data:/data         # encrypted Anthropic keys; same STUDIO_SECRET as studio/.env to keep them readable
+    depends_on:
+      mcp: { condition: service_healthy }
+    restart: unless-stopped
+
+volumes:
+  litecms-pg:

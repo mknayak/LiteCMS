@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><RootNamespace>LiteCMS.Search.Vector</RootNamespace></PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" />
+    <PackageReference Include="Microsoft.ML.Tokenizers" />
+    <PackageReference Include="Microsoft.Extensions.AI.Abstractions" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../LiteCMS.Core/LiteCMS.Core.csproj" />
+    <ProjectReference Include="../LiteCMS.Search.Core/LiteCMS.Search.Core.csproj" />
+  </ItemGroup>
+</Project>

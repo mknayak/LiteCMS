@@ -1,0 +1,16 @@
+**/bin/
+**/obj/
+**/node_modules/
+**/.env
+.git/
+.vs/
+.vscode/
+.idea/
+.keys/
+published/
+models/
+tests/
+studio/
+docs/
+Claude outputs/
+*.tgz

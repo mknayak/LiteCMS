@@ -1,0 +1,146 @@
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using LiteCMS.Core;
+
+namespace LiteCMS.Schema;
+
+/// <summary>A zone declared by a page schema: which components it accepts and how many blocks.</summary>
+public sealed record ZoneRule(string Name, IReadOnlyList<string> Allow, int Max);
+
+/// <summary>
+/// A parsed LiteCMS schema: a JSON Schema subset (type, properties, required, items, enum,
+/// min/maxLength, minimum/maximum, min/maxItems, pattern, format) plus extensions:
+/// <c>x-zones</c> (page zones), <c>x-ref</c> (property holds a reference) and <c>x-search</c> (indexing mark).
+/// </summary>
+public sealed class SchemaDocument
+{
+    public JsonObject Root { get; }
+    public IReadOnlyDictionary<string, ZoneRule> Zones { get; }
+
+    private SchemaDocument(JsonObject root, IReadOnlyDictionary<string, ZoneRule> zones)
+    {
+        Root = root;
+        Zones = zones;
+    }
+
+    public static SchemaDocument Parse(string json)
+    {
+        var root = Json.ParseObject(json);
+        var problems = Lint(root);
+        if (problems.Count > 0)
+            throw CmsException.Invalid("Schema document is not valid.", "Fix the listed problems and save again.", problems);
+        return new SchemaDocument(root, ReadZones(root));
+    }
+
+    public IEnumerable<string> PropertyNames =>
+        (Root["properties"] as JsonObject)?.Select(p => p.Key) ?? [];
+
+    /// <summary>A short machine-friendly outline for the AI client: fields, types, required, zones.</summary>
+    public JsonObject Outline()
+    {
+        var o = new JsonObject();
+        var req = RequiredOf(Root);
+        var fields = new JsonObject();
+        if (Root["properties"] is JsonObject props)
+            foreach (var (name, node) in props)
+            {
+                if (node is not JsonObject p) continue;
+                var f = new JsonObject { ["type"] = TypeName(p) };
+                if (req.Contains(name)) f["required"] = true;
+                if (p["description"] is JsonNode d) f["description"] = d.DeepClone();
+                if (p["maxLength"] is JsonNode ml) f["maxLength"] = ml.DeepClone();
+                if (p["enum"] is JsonArray en) f["enum"] = en.DeepClone();
+                fields[name] = f;
+            }
+        o["fields"] = fields;
+        if (Zones.Count > 0)
+        {
+            var z = new JsonObject();
+            foreach (var zone in Zones.Values)
+                z[zone.Name] = new JsonObject { ["allow"] = new JsonArray(zone.Allow.Select(a => (JsonNode)a!).ToArray()), ["max"] = zone.Max };
+            o["zones"] = z;
+        }
+        return o;
+    }
+
+    private static string TypeName(JsonObject p) =>
+        p["x-ref"] is not null ? "ref" : p["type"]?.ToString() ?? "any";
+
+    private static IReadOnlyDictionary<string, ZoneRule> ReadZones(JsonObject root)
+    {
+        var result = new Dictionary<string, ZoneRule>(StringComparer.Ordinal);
+        if (root["x-zones"] is not JsonObject zones) return result;
+        foreach (var (name, node) in zones)
+        {
+            if (node is not JsonObject z) continue;
+            var allow = (z["allow"] as JsonArray)?.Select(a => a!.GetValue<string>()).ToList() ?? [];
+            var max = z["max"]?.GetValue<int>() ?? 50;
+            result[name] = new ZoneRule(name, allow, max);
+        }
+        return result;
+    }
+
+    internal static HashSet<string> RequiredOf(JsonObject s) =>
+        (s["required"] as JsonArray)?.Select(x => x!.GetValue<string>()).ToHashSet(StringComparer.Ordinal) ?? [];
+
+    private static readonly HashSet<string> Types = ["object", "array", "string", "number", "integer", "boolean"];
+
+    /// <summary>Structural checks on a schema document (for developers saving a schema).</summary>
+    public static List<string> Lint(JsonObject root)
+    {
+        var problems = new List<string>();
+        if (root["type"]?.ToString() != "object") problems.Add("$: root 'type' must be \"object\".");
+        LintNode("$", root, problems, 0);
+
+        if (root["x-zones"] is JsonNode xz)
+        {
+            if (xz is not JsonObject zones) problems.Add("$.x-zones: must be an object of zone name → { allow, max }.");
+            else
+            {
+                if (root["properties"] is JsonObject props && props.ContainsKey("zones"))
+                    problems.Add("$.properties.zones: 'zones' is reserved for x-zones; rename the property.");
+                foreach (var (name, z) in zones)
+                {
+                    if (!Regex.IsMatch(name, "^[a-z][a-z0-9_]*$")) problems.Add($"$.x-zones.{name}: zone names are lower-case identifiers.");
+                    if (z is not JsonObject zo || zo["allow"] is not JsonArray allow || allow.Count == 0)
+                        problems.Add($"$.x-zones.{name}: needs a non-empty 'allow' list of component keys.");
+                    else if (zo["max"] is JsonNode m && (m.GetValueKind() != System.Text.Json.JsonValueKind.Number || m.GetValue<int>() < 1))
+                        problems.Add($"$.x-zones.{name}.max: must be a positive integer.");
+                }
+            }
+        }
+        return problems;
+    }
+
+    private static void LintNode(string path, JsonObject node, List<string> problems, int depth)
+    {
+        if (depth > 8) { problems.Add($"{path}: nesting deeper than 8 levels."); return; }
+        var type = node["type"]?.ToString();
+        if (node["x-ref"] is JsonNode xr)
+        {
+            if (xr is not JsonObject) problems.Add($"{path}.x-ref: must be an object, e.g. {{ \"kind\": \"media\" }}.");
+            return;
+        }
+        if (type is null) problems.Add($"{path}: missing 'type'.");
+        else if (!Types.Contains(type)) problems.Add($"{path}: unknown type '{type}'.");
+        if (node["x-search"] is JsonNode xs && xs.ToString() is var mark && mark is not ("title" or "body" or "keyword" or "facet" or "none"))
+            problems.Add($"{path}.x-search: must be one of title, body, keyword, facet, none.");
+
+        if (type == "object" && node["properties"] is JsonNode pn)
+        {
+            if (pn is not JsonObject props) { problems.Add($"{path}.properties: must be an object."); return; }
+            foreach (var (name, child) in props)
+            {
+                if (child is JsonObject co) LintNode($"{path}.{name}", co, problems, depth + 1);
+                else problems.Add($"{path}.{name}: property definition must be an object.");
+            }
+            foreach (var r in RequiredOf(node))
+                if (!props.ContainsKey(r)) problems.Add($"{path}.required: '{r}' is not a declared property.");
+        }
+        if (type == "array")
+        {
+            if (node["items"] is JsonObject items) LintNode($"{path}[]", items, problems, depth + 1);
+            else problems.Add($"{path}.items: arrays need an 'items' schema.");
+        }
+    }
+}

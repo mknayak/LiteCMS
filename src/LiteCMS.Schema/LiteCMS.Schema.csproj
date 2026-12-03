@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><RootNamespace>LiteCMS.Schema</RootNamespace></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../LiteCMS.Core/LiteCMS.Core.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,12 @@
+{
+	"servers": {
+		"lite-cms": {
+			"url": "http://localhost:5080/mcp",
+			"type": "http",
+            "headers": {
+                "Authorization": "Bearer lcms_11653ea37924_0WA369ecqya7WGIpY-cAyKjPMXgvgOuM"
+            }
+		}
+	},
+	"inputs": []
+}

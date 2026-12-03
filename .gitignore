@@ -1,0 +1,14 @@
+bin/
+obj/
+.vs/
+.idea/
+*.user
+/published/
+/data/
+appsettings.Development.local.json
+/models/
+node_modules/
+studio/dist/
+studio/data/
+.env
+/.keys/

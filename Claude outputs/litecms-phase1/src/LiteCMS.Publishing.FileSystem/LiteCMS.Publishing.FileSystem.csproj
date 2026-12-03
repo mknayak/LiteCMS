@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><RootNamespace>LiteCMS.Publishing.FileSystem</RootNamespace></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../LiteCMS.Core/LiteCMS.Core.csproj" />
+    <ProjectReference Include="../LiteCMS.Publishing/LiteCMS.Publishing.csproj" />
+  </ItemGroup>
+</Project>

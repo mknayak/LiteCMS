@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><RootNamespace>LiteCMS.Repository.PostgreSql</RootNamespace></PropertyGroup>
+  <ItemGroup><EmbeddedResource Include="Migrations/*.sql" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../LiteCMS.Core/LiteCMS.Core.csproj" />
+    <ProjectReference Include="../LiteCMS.Repository/LiteCMS.Repository.csproj" />
+  </ItemGroup>
+</Project>

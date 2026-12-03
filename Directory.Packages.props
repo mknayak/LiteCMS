@@ -1,0 +1,15 @@
+<Project>
+  <ItemGroup>
+    <!-- Hosts only: libraries depend on the BCL (System.Data.Common.DbDataSource) -->
+    <PackageVersion Include="Npgsql" Version="9.0.3" />
+    <PackageVersion Include="ModelContextProtocol.AspNetCore" Version="2.1.0" />
+    <!-- Search.Vector: local embeddings (Phase 2) -->
+    <PackageVersion Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
+    <PackageVersion Include="Microsoft.ML.Tokenizers" Version="1.0.1" />
+    <PackageVersion Include="Microsoft.Extensions.AI.Abstractions" Version="9.5.0" />
+    <!-- Tests -->
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageVersion Include="xunit" Version="2.9.2" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+</Project>

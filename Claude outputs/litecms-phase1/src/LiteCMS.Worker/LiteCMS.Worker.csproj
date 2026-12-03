@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>LiteCMS.Worker</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Npgsql" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/HostComposition.cs" Link="HostComposition.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../LiteCMS.Services/LiteCMS.Services.csproj" />
+    <ProjectReference Include="../LiteCMS.Repository.PostgreSql/LiteCMS.Repository.PostgreSql.csproj" />
+    <ProjectReference Include="../LiteCMS.Search.Db/LiteCMS.Search.Db.csproj" />
+    <ProjectReference Include="../LiteCMS.Publishing.FileSystem/LiteCMS.Publishing.FileSystem.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="appsettings.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

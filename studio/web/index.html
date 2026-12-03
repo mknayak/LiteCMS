@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LiteCMS Studio</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      // Never a silent white page: record early errors, and if the app hasn't drawn anything after 6 s, say so.
+      window.__studioErrors = [];
+      addEventListener("error", (e) => window.__studioErrors.push(String(e.message || (e.target && e.target.src) || e)), true);
+      addEventListener("unhandledrejection", (e) => window.__studioErrors.push(String(e.reason && (e.reason.stack || e.reason))));
+      setTimeout(() => {
+        const root = document.getElementById("root");
+        if (root && !root.childElementCount) {
+          root.innerHTML = '<div style="max-width:640px;margin:15vh auto;font:14px system-ui;padding:0 20px">' +
+            "<h2>Studio didn't start</h2><p>Try a hard refresh (Cmd+Shift+R). If it stays blank, send this to your admin:</p><pre id=\"studio-boot-errors\" style=\"white-space:pre-wrap;background:#f3f3f0;padding:12px;border-radius:8px\"></pre></div>";
+          document.getElementById("studio-boot-errors").textContent =
+            (window.__studioErrors.join("\n") || "No script errors were recorded; the app script may not have loaded.") + "\n" + navigator.userAgent;
+        }
+      }, 6000);
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
