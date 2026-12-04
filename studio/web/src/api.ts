@@ -2,6 +2,8 @@ export type Me = {
   user: { id: string; email: string; name: string };
   globalRoles: string[];
   sites: Array<{ site: string; name: string; roles: string[] }>;
+  usage?: { used: number; allowance: number; percent: number; warn: boolean; blocked: boolean; resetsOn: string };
+  aiReady?: boolean;
 };
 
 export type Prompt = { id: string; key: string; title: string; body: string; starter: boolean; scope: string; placeholders: string[] };
@@ -17,6 +19,8 @@ export type TaskEvent =
   | { type: "done"; subtype: string; costUsd?: number; turns?: number }
   | { type: "error"; message: string }
   | { type: "step_up"; url: string; action: string }
+  | { type: "usage"; used: number; allowance: number; percent: number; warn: boolean; blocked: boolean; resetsOn: string }
+  | { type: "bound"; item: string }
   | { type: "closed" };
 
 export async function api<T = any>(path: string, init?: { method?: string; body?: unknown }): Promise<T> {
@@ -40,7 +44,7 @@ export type TreeNode = { item: ItemSummary; childCount: number; children?: TreeN
 export type VersionSummary = { id: string; versionNo: number; state: string; locale: string; createdBy: string; updatedAt: string; title?: string | null; submitNote?: string | null; stateLabel?: string | null };
 /** Agent review (get_review). */
 export type ReviewCheck = { name: string; passed: boolean; evidence: string; source?: string | null; path?: string | null; deterministic?: boolean };
-export type DimensionView = { dimension: "intent" | "brand" | "policy" | "ui"; passed: boolean; score?: number | null; threshold?: number | null; skipped: boolean; error?: string | null; checks: ReviewCheck[] };
+export type DimensionView = { dimension: "intent" | "brand" | "policy" | "ui"; passed: boolean; score?: number | null; threshold?: number | null; skipped: boolean; error?: string | null; checks: ReviewCheck[]; note?: string | null };
 export type ReviewView = {
   runId: string; versionId: string; versionNo: number; status: "running" | "completed" | "failed";
   outcome: "pending" | "auto_approved" | "awaiting_approval" | "returned" | "superseded"; reason?: string | null; dimensions: DimensionView[];

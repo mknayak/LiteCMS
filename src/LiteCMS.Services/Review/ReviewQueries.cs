@@ -43,7 +43,7 @@ public sealed class GetReview(CmsContext ctx)
         {
             VersionState.Draft when enabled && brief.MissingForReview().Count > 0 => "Complete the brief with set_brief, then submit_for_approval.",
             VersionState.Draft => "Submit with submit_for_approval when it's ready.",
-            VersionState.InReview => "AI agents are reviewing it. Check again in a few seconds.",
+            VersionState.InReview => InReviewStep(version, latest, ctx.Clock.UtcNow),
             VersionState.Returned => "Fix the failed checks (any edit starts a new draft), then submit again.",
             VersionState.PendingApproval => "Waiting for an Approver" + (latest?.Outcome == ReviewOutcome.AwaitingApproval && latest.Reason is not null ? $": {latest.Reason}." : "."),
             VersionState.Approved => version.PublishAt is { } at ? $"Approved; publishes at {at:u}." : "Approved; waiting to be published.",
@@ -53,6 +53,19 @@ public sealed class GetReview(CmsContext ctx)
         return new ReviewStatusResult(await Shape.ItemAsync(s, item, ct, st, version), Shape.Version(version), Shape.State(version.State),
             Shape.StateLabel(version.State), brief, enabled ? brief.MissingForReview() : [], enabled,
             latest is null ? null : ReviewView.From(latest, version), runs.Skip(1).Take(5).Select(r => ReviewView.From(r, version)).ToList(), next);
+    }
+
+    /// <summary>Says plainly when nothing is picking the review up, instead of "check again" forever.</summary>
+    internal static string InReviewStep(ItemVersion version, ReviewRun? latest, DateTimeOffset now)
+    {
+        var waited = now - version.UpdatedAt;
+        if (latest is { Status: ReviewStatus.Running }) return "AI agents are reviewing it now. Check again in a few seconds.";
+        if (latest is { Status: ReviewStatus.Failed } && latest.VersionId == version.Id)
+            return $"The last AI review attempt failed ({latest.Reason}). It retries automatically; after 3 failures an Approver takes over. You can also withdraw_submission.";
+        if (waited > TimeSpan.FromMinutes(1) && (latest is null || latest.VersionId != version.Id || latest.FinishedAt < version.UpdatedAt))
+            return $"Waiting for the AI review worker: nothing has picked this up for {(int)waited.TotalMinutes} min. The review worker isn't running " +
+                   "(check the LiteCMS Worker, or that LiteCMS:Review:RunInMcpHost isn't false, and the host logs for \"Agent review\"). withdraw_submission takes it back to draft.";
+        return "AI agents are reviewing it. Check again in a few seconds.";
     }
 }
 
@@ -136,14 +149,16 @@ public sealed class SetReviewPolicy(CmsContext ctx)
     {
         await using var s = await ctx.Store.OpenAsync(ct);
         var st = await Load.SiteAsync(s, caller, input.Site, Permission.ManageSites, ct);
+        if (await s.ReviewConfigs.GetActiveAsync(st.Id, ReviewConfigKind.Rules, ct) is { } active)
+            throw CmsException.Conflict($"{st.Key} manages its review rules through versions (v{active.Version} is active), so they can't be changed directly.",
+                "Use propose_review_config with kind rules, run a dry run, and have a different Admin approve it.");
         if (!opts.DryRun) ctx.RequireStepUp(caller, "change agent review settings");
         var settings = Json.ParseObject(st.Settings);
         var before = ctx.ReviewPolicyFor(st).ToJson();
         var current = settings["review"] as JsonObject ?? before.DeepClone().AsObject();
         JsonMerge.Apply(current, input.Patch);
-        var parsed = ReviewPolicy.FromSettings(new JsonObject { ["review"] = current.DeepClone() }.ToJsonString(), ctx.Options.ReviewEnabledByDefault);
-        foreach (var (k, v) in new[] { ("intent", parsed.IntentThreshold), ("brand", parsed.BrandThreshold), ("policy", parsed.PolicyThreshold) })
-            if (v < 50) throw CmsException.Invalid($"The {k} threshold of {v} is too low to trust an auto-approval.", "Use 50–100; 85–95 is typical.");
+        ReviewAdminText.CheckLimits(current, ctx.Options.ReviewGuardrails);
+        var parsed = ReviewPolicy.FromSettings(new JsonObject { ["review"] = current.DeepClone() }.ToJsonString(), ctx.Options.ReviewEnabledByDefault, ctx.Options.ReviewGuardrails);
         settings["review"] = parsed.ToJson();
         st.Settings = settings.ToJsonString();
         await s.Sites.UpdateAsync(st, ct);
@@ -153,5 +168,41 @@ public sealed class SetReviewPolicy(CmsContext ctx)
         if (!opts.DryRun) await s.CommitAsync(ct);
         return new WriteResult<ReviewPolicyResult>(summary, opts.DryRun,
             new ReviewPolicyResult(st.Key, true, parsed.ToJson(), ctx.ReviewModel is not UnavailableReviewModel, ctx.ReviewModel.Name), diff);
+    }
+}
+
+/// <summary>
+/// rerun_review: sends a version back through AI review when it went to an Approver only because scoring was unavailable
+/// (no key, provider error, timeout) — for example after the review key was fixed. The author or an Approver can do it.
+/// </summary>
+public sealed class RerunReview(CmsContext ctx)
+{
+    public async Task<WriteResult<VersionSummary>> ExecuteAsync(CallerContext caller, string itemOrVersion, WriteOptions opts, string? site = null, CancellationToken ct = default)
+    {
+        await using var s = await ctx.Store.OpenAsync(ct);
+        var (item, version) = await Load.TargetAsync(s, caller, itemOrVersion, Permission.ReadDrafts, i => i.LatestVersionId, ct, site);
+        if (!caller.Has(item.SiteId, Permission.SubmitForApproval) && !caller.Has(item.SiteId, Permission.Approve))
+            throw CmsException.Forbidden("Only the author or an Approver can re-run AI review.");
+        if (version.State != VersionState.PendingApproval)
+            throw CmsException.Conflict($"v{version.VersionNo} is {VersionWorkflow.Describe(version.State)}; only a version waiting for an Approver can be re-reviewed.",
+                version.State == VersionState.Draft ? "Submit it with submit_for_approval." : null);
+        var st = await s.Sites.GetAsync(item.SiteId, ct) ?? throw CmsException.NotFound("Site", item.SiteId);
+        if (!ctx.ReviewPolicyFor(st).Enabled) throw CmsException.Conflict("AI review is off for this site.");
+        var latest = (await s.Reviews.ListByVersionAsync(version.Id, ct)).FirstOrDefault();
+        var unscored = latest is not null && (latest.Status == ReviewStatus.Failed
+            || ReviewAdminText.Dimensions(latest).Any(d => d.Error is not null) || latest.Reason?.StartsWith("AI review failed", StringComparison.Ordinal) == true);
+        if (!unscored)
+            throw CmsException.Conflict("This version was scored; it is waiting for an Approver because of the manual-approval list or its result.",
+                "An Approver decides it with approve or reject. To change it, withdraw_submission and edit.");
+        if (ctx.ReviewModel is UnavailableReviewModel)
+            throw CmsException.Conflict("No AI review key is configured on the LiteCMS server, so a re-run would fail the same way.",
+                "Set LITECMS_REVIEW_API_KEY (or STUDIO_ANTHROPIC_API_KEY) in LiteCMS's .env and restart the mcp and worker containers.");
+        var evt = VersionWorkflow.Apply(version, WorkflowAction.StartReview, caller.UserId, caller.Agent, "AI review re-run", ctx.Clock.UtcNow);
+        await s.Versions.UpdateAsync(version, ct);
+        await s.Versions.AddEventAsync(evt, ct);
+        var summary = $"Sent v{version.VersionNo} of {item.Path} back to AI review; get_review shows the result in a few seconds.";
+        await Audit.WriteAsync(s, ctx, caller, "rerun_review", summary, item.SiteId, item.Id, version.Id, ct: ct);
+        if (!opts.DryRun) await s.CommitAsync(ct);
+        return new WriteResult<VersionSummary>(summary, opts.DryRun, Shape.Version(version));
     }
 }

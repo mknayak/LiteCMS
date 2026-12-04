@@ -43,6 +43,8 @@ public sealed record PublishedBlock
     /// through manifest.items[include] instead. Lets one edit update hundreds of pages without rebuilding them.
     /// </summary>
     [JsonPropertyName("include")] public string? Include { get; init; }
+    /// <summary>The look the author picked from the component's x-variants (null = default). Channels map it to their own styling.</summary>
+    [JsonPropertyName("variant"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Variant { get; init; }
     [JsonPropertyName("data")] public JsonObject Data { get; init; } = new();
 }
 

@@ -12,6 +12,7 @@ public sealed class ReviewWorker(AgentReviewer reviewer, ILogger<ReviewWorker> l
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        log.LogInformation("Agent review worker started: reviewing submitted drafts (scorer: {Model}).", reviewer.ModelName);
         var idle = TimeSpan.FromSeconds(1);
         while (!stoppingToken.IsCancellationRequested)
         {

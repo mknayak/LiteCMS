@@ -149,11 +149,12 @@ public static class PageBuilder
                     {
                         var id = b["id"]?.ToString() ?? "";
                         var type = b["type"]?.ToString() ?? "";
+                        var variant = b["variant"]?.ToString();
                         if (b["inline"] is JsonObject inline)
                         {
                             list.Add(new PublishedBlock
                             {
-                                Id = id, Type = type, Source = "inline",
+                                Id = id, Type = type, Source = "inline", Variant = variant,
                                 Data = await resolver.ResolveObjectAsync(inline, 1, stack, ct),
                             });
                         }
@@ -162,7 +163,7 @@ public static class PageBuilder
                             var shared = await resolver.ItemAsync(includeId, ct);
                             if (shared is null || shared.ArchivedAt is not null || shared.LiveVersionId is null) continue;
                             resolver.Includes.Add(includeId);
-                            list.Add(new PublishedBlock { Id = id, Type = type, Source = "shared", ItemId = includeId, Include = includeId });
+                            list.Add(new PublishedBlock { Id = id, Type = type, Source = "shared", ItemId = includeId, Include = includeId, Variant = variant });
                         }
                         else if (b["ref"]?.ToString() is string refId)
                         {
@@ -170,7 +171,7 @@ public static class PageBuilder
                             if (resolved["missing"] is not null) continue; // never ship a block that points at nothing
                             resolved.Remove("id");
                             resolved.Remove("type");
-                            list.Add(new PublishedBlock { Id = id, Type = type, Source = "shared", ItemId = refId, Data = resolved });
+                            list.Add(new PublishedBlock { Id = id, Type = type, Source = "shared", ItemId = refId, Data = resolved, Variant = variant });
                         }
                     }
                 zones[zone] = list;

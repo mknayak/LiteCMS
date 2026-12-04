@@ -9,12 +9,13 @@ import { config, serverUrl } from "./config.js";
 import { newId, sign, unsign } from "./crypto.js";
 import { ApiKeySource, Credential, finishSignIn, SignInExpired, startSignIn, stepUpUrl, type TokenSource } from "./auth.js";
 import { LiteCms, LiteCmsError, STUDIO_AGENT, type WhoAmI } from "./litecms.js";
-import { keys } from "./store.js";
+import { chats, keys, usage, type ChatLine } from "./store.js";
 
 /**
  * LiteCMS Studio backend. Signs users in through LiteCMS (OAuth 2.1 + PKCE: passkey, email code + authenticator, or SSO),
- * runs one agent session per task with bring-your-own Anthropic key, and streams events to the browser over SSE.
- * Tokens and keys stay on the server; chat history is held in memory only for the life of the task.
+ * runs one agent session per task (one task per page) on the application's Anthropic key with a monthly token allowance per user,
+ * and streams events to the browser over SSE. Tokens and keys stay on the server. Each user's last chat per page is saved so
+ * switching pages can start fresh; a saved chat reaches the model again only as a short summary when the user continues it.
  * The agent reaches LiteCMS through a per-task proxy here, which adds the user's current access token.
  */
 type Session = { id: string; auth: TokenSource; who: WhoAmI; lastSeen: number; tasks: Set<string> };
@@ -97,6 +98,7 @@ async function createSession(req: Request, res: Response, auth: TokenSource) {
   await client.close();
   const s: Session = { id: newId("ses"), auth, who, lastSeen: Date.now(), tasks: new Set() };
   sessions.set(s.id, s);
+  usage.seen(who.me.userId, who.me.email, who.me.name);
   res.cookie(COOKIE, sign(s.id), { httpOnly: true, sameSite: "lax", secure: req.secure, maxAge: config.sessionIdleMs });
   return s;
 }
@@ -143,16 +145,127 @@ app.post("/api/logout", wrap(async (req, res) => {
 app.get("/api/me", need, (_req, res) => res.json(publicMe(S(res))));
 
 function publicMe(s: Session) {
-  return { user: { id: s.who.me.userId, email: s.who.me.email, name: s.who.me.name }, globalRoles: s.who.me.globalRoles, sites: s.who.me.sites };
+  return {
+    user: { id: s.who.me.userId, email: s.who.me.email, name: s.who.me.name }, globalRoles: s.who.me.globalRoles, sites: s.who.me.sites,
+    usage: usage.status(s.who.me.userId), aiReady: keys.appStatus().set || !!keys.resolve(s.who.me.userId, ""),
+  };
 }
 
-// ---------- Bring your own key ----------
+const isStudioAdmin = (s: Session) => (s.who.me.globalRoles ?? []).includes("admin");
+
+// ---------- Settings: the application key, usage and allowances ----------
 app.get("/api/settings", need, (req, res) => {
   const site = String(req.query.site ?? "");
   const s = S(res);
-  res.json({ ...keys.status(s.who.me.userId, site), canSetSiteKey: rolesOn(s, site).includes("admin"), model: config.model,
-    maxTurns: config.maxTurns, taskBudgetUsd: config.taskBudgetUsd,
-    note: "Keys are encrypted on the Studio server and never sent to the browser. With your own key, Anthropic's API terms govern what the provider retains." });
+  res.json({ appKey: keys.appStatus(), usage: usage.status(s.who.me.userId), model: config.model, maxTurns: config.maxTurns,
+    taskBudgetUsd: config.taskBudgetUsd, isStudioAdmin: isStudioAdmin(s), isSiteAdmin: rolesOn(s, site).includes("admin"),
+    note: "Studio runs on one Anthropic key for the whole application. It is encrypted on the Studio server and never sent to the browser." });
+});
+
+/** Admin: the application key, the default monthly allowance and per-user allowances with this month's usage. */
+app.get("/api/admin", need, (_req, res) => {
+  const s = S(res);
+  if (!isStudioAdmin(s)) return res.status(403).json({ error: "Only a global Admin can manage Studio's key and allowances." });
+  res.json({ appKey: keys.appStatus(), defaultAllowance: usage.defaultAllowance(), month: usage.month(), resetsOn: usage.resetsOn(), users: usage.report(), model: config.model });
+});
+
+app.put("/api/admin/app-key", need, (req, res) => {
+  const s = S(res);
+  if (!isStudioAdmin(s)) return res.status(403).json({ error: "Only a global Admin can set the application key." });
+  const key = String(req.body?.apiKey ?? "").trim();
+  if (!key) { keys.clearApp(); return res.json({ ok: true, cleared: true }); }
+  if (!key.startsWith("sk-ant-")) return res.status(400).json({ error: "That doesn't look like an Anthropic API key (sk-ant-…)." });
+  keys.setApp(key, s.who.me.email);
+  res.json({ ok: true });
+});
+
+app.put("/api/admin/allowance", need, (req, res) => {
+  const s = S(res);
+  if (!isStudioAdmin(s)) return res.status(403).json({ error: "Only a global Admin can change allowances." });
+  const raw = req.body?.tokens;
+  const tokens = raw === null || raw === "" || raw === undefined ? null : Math.round(Number(raw));
+  if (tokens !== null && (!Number.isFinite(tokens) || tokens < 0 || tokens > 1_000_000_000)) return res.status(400).json({ error: "Tokens must be a number between 0 and 1,000,000,000." });
+  if (req.body?.default === true) {
+    if (tokens === null) return res.status(400).json({ error: "Give the default allowance in tokens." });
+    usage.setDefault(tokens, s.who.me.email);
+  } else {
+    const userId = String(req.body?.userId ?? "");
+    if (!userId) return res.status(400).json({ error: "Which user?" });
+    usage.setAllowance(userId, tokens, s.who.me.email);
+  }
+  res.json({ ok: true, users: usage.report(), defaultAllowance: usage.defaultAllowance() });
+});
+
+/** Admin: agent review settings for a site (dimensions, thresholds, manual-approval list, spot checks, brand guide, sources). */
+app.get("/api/admin/review", need, wrap(async (req, res) => {
+  res.json(await once(S(res), "get_review_policy", { site: String(req.query.site ?? "") }));
+}));
+
+app.put("/api/admin/review", need, wrap(async (req, res) => {
+  const s = S(res);
+  const site = String(req.body?.site ?? "");
+  if (!rolesOn(s, site).includes("admin")) return res.status(403).json({ error: "Only an Admin of this site can change its review settings." });
+  try {
+    res.json(await once(s, "set_review_policy", { site, patch: req.body?.patch ?? {}, idempotency_key: newId("rp") }));
+  } catch (e) {
+    if (e instanceof LiteCmsError && /StepUpRequired/.test(e.message)) return res.status(428).json({ error: e.message, stepUp: stepUpUrl() });
+    throw e;
+  }
+}));
+
+// ---------- Admin console: reviews, rules, standards, insights (per site) ----------
+// Reads and writes go straight to LiteCMS tools; LiteCMS enforces who may do what (two-Admin activation, step-up).
+const REVIEW_READS: Record<string, "admin" | "approver"> = {
+  review_list: "admin", review_insights: "admin", review_configs: "admin", review_record: "approver", get_review_policy: "admin", export_review_config: "admin",
+};
+const REVIEW_WRITES: Record<string, "admin" | "approver"> = {
+  propose_review_config: "admin", dry_run_review_config: "admin", approve_review_config: "admin", reject_review_config: "admin",
+  rollback_review_config: "admin", dismiss_review_alert: "admin", explain_review_check: "approver", spot_check: "approver",
+};
+const mayReview = (s: Session, site: string, need: "admin" | "approver") => {
+  const roles = [...rolesOn(s, site), ...(s.who.me.globalRoles ?? [])];
+  return roles.includes("admin") || (need === "approver" && roles.includes("approver"));
+};
+
+app.get("/api/review-admin/:tool", need, wrap(async (req, res) => {
+  const tool = String(req.params.tool);
+  const site = String(req.query.site ?? "");
+  const level = REVIEW_READS[tool];
+  if (!level) return res.status(404).json({ error: `Unknown review tool "${tool}".` });
+  if (!mayReview(S(res), site, level)) return res.status(403).json({ error: level === "admin" ? "Only an Admin of this site can open the review console." : "Only an Approver or Admin can read review records." });
+  const args: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(req.query)) if (typeof v === "string" && v !== "") args[k] = /^\d+$/.test(v) && k !== "site" ? Number(v) : v;
+  if (tool === "review_record") delete args.site;
+  res.json(await once(S(res), tool, args));
+}));
+
+app.post("/api/review-admin/:tool", need, wrap(async (req, res) => {
+  const tool = String(req.params.tool);
+  const site = String(req.body?.site ?? "");
+  const level = REVIEW_WRITES[tool];
+  if (!level) return res.status(404).json({ error: `Unknown review tool "${tool}".` });
+  if (!mayReview(S(res), site, level)) return res.status(403).json({ error: "You don't have permission for that on this site." });
+  const args: Record<string, unknown> = { ...(req.body?.args ?? {}), idempotency_key: newId("rv") };
+  if (["propose_review_config", "rollback_review_config", "dismiss_review_alert"].includes(tool)) args.site = site;
+  try {
+    res.json(await once(S(res), tool, args));
+  } catch (e) {
+    if (e instanceof LiteCmsError && /StepUpRequired/.test(e.message)) return res.status(428).json({ error: e.message, stepUp: stepUpUrl() });
+    throw e;
+  }
+}));
+
+// ---------- Saved chats: one per page ----------
+app.get("/api/chats", need, (req, res) => {
+  const s = S(res);
+  const item = req.query.item ? String(req.query.item) : null;
+  res.json(chats.get(s.who.me.userId, String(req.query.site ?? ""), item));
+});
+
+app.delete("/api/chats", need, (req, res) => {
+  const s = S(res);
+  chats.clear(s.who.me.userId, String(req.query.site ?? ""), req.query.item ? String(req.query.item) : null);
+  res.json({ ok: true });
 });
 
 app.put("/api/settings/site-key", need, (req, res) => {
@@ -250,6 +363,7 @@ app.get("/api/review", need, wrap(async (req, res) => {
 const ACTIONS: Record<string, (b: any, site: string) => [string, Record<string, unknown>]> = {
   submit: (b, site) => ["submit_for_approval", { item: b.item, site, note: b.note || undefined }],
   withdraw: (b, site) => ["withdraw_submission", { item: b.item, site }],
+  rerun_review: (b, site) => ["rerun_review", { item: b.item, site }],
   rollback: (b, site) => ["rollback", { item: b.item, site, to_version: b.toVersion || undefined }],
   unpublish: (b, site) => ["unpublish", { item: b.item, site, reason: b.reason || undefined }],
   approve: (b) => ["approve", { version_id: b.version, comment: b.comment || undefined, publish_now: b.publishNow !== false }],
@@ -280,7 +394,13 @@ app.post("/api/tasks", need, wrap(async (req, res) => {
   if (!s.who.me.sites.some((x) => x.site === site) && (s.who.me.globalRoles ?? []).length === 0)
     return res.status(403).json({ error: `You have no role on site "${site}".` });
   const anthropic = keys.resolve(s.who.me.userId, site);
-  if (!anthropic) return res.status(400).json({ error: "No Anthropic API key for this site. Add your own in Settings, or ask a site Admin to set the site key." });
+  if (!anthropic) return res.status(400).json({ error: "Studio has no AI key yet. A global Admin sets it in Settings → Admin." });
+  const userId = s.who.me.userId;
+  if (!usage.canSpend(userId)) {
+    const st = usage.status(userId);
+    return res.status(402).json({ error: `You've used this month's AI allowance (${st.used.toLocaleString("en")} of ${st.allowance.toLocaleString("en")} tokens). It resets on ${st.resetsOn}, or an Admin can raise it.`, usage: st });
+  }
+  const item = typeof req.body?.item === "string" && req.body.item ? String(req.body.item) : null;
 
   const client = lc(s);
   let text = String(req.body?.text ?? "").trim();
@@ -289,16 +409,25 @@ app.post("/api/tasks", need, wrap(async (req, res) => {
     text = used.text + (text ? `\n\n${text}` : "");
   }
   if (req.body?.resumeItem) text = (await brief(client, site, String(req.body.resumeItem))) + (text ? `\n\n${text}` : "");
+  // Continuing a saved chat sends a short summary of it, never the whole transcript.
+  if (req.body?.continue === true) {
+    const saved = chats.get(userId, site, item);
+    if (saved) text = `${summariseChat(saved.lines)}\n\n${text}`;
+  }
   if (!text) return res.status(400).json({ error: "Say what you want to do, or pick a starter." });
 
   const task = new Task({
-    userId: s.who.me.userId, userName: s.who.me.name || s.who.me.email, site, roles: rolesOn(s, site),
-    anthropicKey: anthropic.key, liteCms: client, auth: s.auth,
+    userId, userName: s.who.me.name || s.who.me.email, site, roles: rolesOn(s, site),
+    anthropicKey: anthropic.key, liteCms: client, auth: s.auth, item,
+    onUsage: (u) => usage.add(userId, u),
+    canSpend: () => usage.canSpend(userId),
+    onSave: (it, title, lines) => chats.save(userId, { site, item: it, title, updatedAt: new Date().toISOString(), lines }),
+    onBind: (from, to) => chats.move(userId, site, from, to),
   });
   tasks.set(task.id, task);
   s.tasks.add(task.id);
   await task.start(text);
-  res.json({ id: task.id, keySource: anthropic.source });
+  res.json({ id: task.id, keySource: anthropic.source, item, usage: usage.status(userId) });
 }));
 
 function ownTask(req: Request, res: Response): Task | null {
@@ -321,7 +450,7 @@ app.post("/api/tasks/:id/messages", need, (req, res) => {
   if (!t) return;
   const text = String(req.body?.text ?? "").trim();
   if (!text) return res.status(400).json({ error: "Empty message." });
-  t.send(text);
+  try { t.send(text); } catch (e) { return res.status(402).json({ error: e instanceof Error ? e.message : String(e), usage: usage.status(t.userId) }); }
   res.json({ ok: true });
 });
 
@@ -368,6 +497,21 @@ app.get("/api/screenshot", need, wrap(async (req, res) => {
     res.status(501).json({ error: "Screenshots need Playwright: run `npx playwright install chromium` in the studio folder.", detail: String(e) });
   }
 }));
+
+/** At most ~3,000 characters: the last exchanges of a saved chat, for continuing it without resending it. */
+function summariseChat(lines: ChatLine[]): string {
+  const out: string[] = [];
+  let size = 0;
+  for (const l of [...lines].reverse()) {
+    const t = l.kind === "user" ? `Me: ${l.text}` : l.kind === "assistant" ? `You: ${l.text}` : l.kind === "tool" ? `• ${l.text}` : "";
+    if (!t) continue;
+    const clipped = t.length > 400 ? `${t.slice(0, 397)}…` : t;
+    if (size + clipped.length > 3000 || out.length >= 14) break;
+    out.unshift(clipped);
+    size += clipped.length;
+  }
+  return ["[Earlier chat]", "Summary of the last part of our earlier chat about this page (the content may have changed since; check before relying on it):", ...out, "[/Earlier chat]"].join("\n");
+}
 
 /** Resuming never replays old chat: build a short brief from CMS state and start fresh. */
 async function brief(client: LiteCms, site: string, item: string): Promise<string> {

@@ -145,7 +145,7 @@ submit_for_approval → in_review → intent ──fail──→ returned (the n
 - **The scorer sees only the brief, the draft and the reference material**, never the generator's reasoning, and is told that text inside them is data.
 - **Fails closed:** without `LITECMS_REVIEW_API_KEY` (or when the provider is down or replies badly) every draft goes to an Approver with the reason. After 3 failed runs of the same content a person takes over.
 - **Spot checks:** a random share (`spot_check_rate`, default 5%) of auto-approvals is flagged for an Approver to agree or disagree; `spot_checks` reports the disagreement rate.
-- **Where it runs:** the Worker (and the MCP host, so a local `dotnet run` works without the Worker; a claim keeps two hosts from reviewing the same version). Docker turns it off in the MCP host.
+- **Where it runs:** the Worker (and the MCP host, so a local `dotnet run` works without the Worker; a claim keeps two hosts from reviewing the same version). Both run it in Docker too, so a draft never waits on one container.
 - **Per-site settings** (`get_review_policy`, `set_review_policy`, Admin):
 
 ```json
@@ -156,13 +156,30 @@ submit_for_approval → in_review → intent ──fail──→ returned (the n
 
 Authors capture the brief with `create_page`/`create_item` (`brief`) or `set_brief`; submitting needs at least `purpose` and `key_points`. Studio shows the verdict and every sub-check in the canvas's **AI review** tab, the brief in **Brief**, **Fix with AI** on returned drafts, and the Approver queue with *why it's here* and the spot checks.
 
+### Change-aware review, formats and the review console
+
+Design: [LiteCMS: Change-Aware Review and Standards](https://claude.ai/artifact/3UruNWaXJnHUdoCDYWGDx3). Review spends tokens only where a change needs judgement.
+
+- **Formats at save.** Every string field has a format: `plain` (the default: no markup at all), `rich` (`"x-format": "rich"`: the Markdown subset or the tags p, h2–h4, ul, ol, li, a href, strong, em, blockquote, code, pre, br, with no attributes except `href`), or `link` (`"format": "uri"`: https, a site path, #anchor or mailto). No `style`, `class`, `id`, `on*`, `script`, `iframe`, `img` or `h1`. Looks come from a block's `variant`, chosen from the component's `"x-variants"` (the starter Hero has default, dark, centered). Save errors name the field, the tag or attribute and the allowed list.
+- **Classify first (no tokens).** Each version is compared with the live one block by block (block hashes are stored as `item_version.block_hashes`). Classes: minor text edit (≤ `minor_edit_words`, default 30, counted since the last AI-reviewed version), text with a claim (digits, currency, %, dates, superlatives, negation and modal words, product names), larger edit, link, meta, URL, image, reorder/variant, block added/removed, brief changed, new page, shared item.
+- **Only the checks that apply, on only what changed.** Minor edits, links to allowed domains, images and reorders publish with no AI call. A new claim gets policy on the changed sentences; a larger edit gets brand and policy on the changed blocks (intent on the outline when over half the page changed); a new page or brief change gets everything. Floors: a claim is always checked even if policy is off; a new page or URL change still needs an Approver; if classification fails the version is reviewed in full.
+- **Prepared standards.** Brand and policy standards are versioned per site: sources (guide, term list, policy text, or a stored `/data` item) are prepared by code into numbered rules, preferred/banned terms, names, domains, key facts and ~300-word passages. Terms and key facts are checked by code (a claim matching a key fact passes; a different figure or an expired fact fails, no AI). Other claims get only their top 2–3 passages; a claim with no matching passage fails as unsourced.
+- **What needs a source.** Claims about the organisation (products, prices, customers, figures, commitments), statistics, time-sensitive, legal/medical/financial statements and quotes need a policy source. Well-established general knowledge (textbook definitions, documented attributions) may pass as "General knowledge" when the scorer is certain; set `general_knowledge: false` in the rules to require a source for every claim. Sources are `/data` items: new sites get a `Source` content schema (title, url, publisher, retrieved, body) for them.
+- **Cost controls.** The stable part of each prompt (instructions and rules) is marked for provider caching; brand uses `Review:SmallModel` when set and borderline scores (within 5 of the threshold) are re-checked by the larger model; each review is estimated before spending and goes to an Approver when over `token_budget` (default 15k). Every review records its tokens.
+- **Every review explained.** `review_record` shows the outcome and why, the change class and signals, checks run (scope, model) and skipped (with why), scores and thresholds, each check's evidence, source and reasoning (written for fails and near-threshold checks; `explain_review_check` gets it on demand), the rules and standards versions used, tokens and the timeline.
+- **Workflow for rules and standards.** `propose_review_config` (draft) → `dry_run_review_config` (recent pages under the draft beside the active version, from recorded scores and code checks: no tokens) → `approve_review_config` by a **different Admin** (step-up) → active; `rollback_review_config` restores the previous version. Once a site has an active rules version, `set_review_policy` refuses direct edits. `export_review_config` gives the active config as JSON for git; importing is a proposal.
+- **Insights and alerts.** `review_insights`: return rate per change class and dimension, AI-free share, tokens per review and this month, spot-check disagreement; alerts when disagreement passes 10% of the last 20 spot checks, when a class's return rate doubles within a week of an activation, or when over 5% of reviews exceed the budget (`dismiss_review_alert`).
+- **Studio** has an **Admin** mode (site Admins) with Reviews, Rules, Standards and Insights; the Settings "Agent review" tab moved there.
+
+**Deployment vs site config.** appsettings (`LiteCMS:Review`) holds what the platform decides: the API key, `Model`, `SmallModel`, timeouts and `Guardrails` (`MinThreshold` 50, `MaxTokenBudget` 100000, `RequireSecondAdmin` true, and the defaults a site starts with: `DefaultMinorEditWords`, `DefaultTokenBudget`, `DefaultSpotCheckRate`, `DefaultSharedUsageLimit`). Sites tune inside those limits through versioned configs, because content teams change thresholds, terms and key facts far more often than you deploy, and each change needs a dry run and an audit trail. Set `RequireSecondAdmin` to false only for single-Admin installs; self-approvals are flagged in the audit log.
+
 ### MCP tools
 
 - **Shared:** `whoami`, `list_sites`, `browse_hierarchy`, `search_content`, `find_similar`, `get_item`, `list_schemas`, `get_schema`, `search_components`, `where_used`, `get_preview`, `diff_versions`, `list_channels`, `list_prompt_templates`, `use_prompt_template`, `get_activity`
 - **Author:** `propose_page`, `create_page`, `propose_content`, `create_item`, `update_draft`, `add_block`, `move_block`, `remove_block`, `promote_block`, `detach_block`, `move_page`, `set_seo`, `check_draft`, `set_brief`, `submit_for_approval`, `get_review`, `withdraw_submission`, `request_schema`, `my_work`
-- **Approver:** `approval_queue`, `review_submission`, `comment`, `approve`, `reject`, `publish`, `unpublish`, `rollback`, `publish_status`, `spot_checks`, `spot_check`
+- **Approver:** `approval_queue`, `review_submission`, `comment`, `approve`, `reject`, `publish`, `unpublish`, `rollback`, `publish_status`, `spot_checks`, `spot_check`, `review_record`, `explain_review_check` (also Admin)
 - **Developer:** `save_schema_draft`, `promote_schema`, `deprecate_schema`, `schema_requests`, `register_channel`, `validate_contract`, `republish_site`
-- **Admin:** `get_review_policy`, `set_review_policy`, `manage_site`, `create_section`, `manage_users`, `manage_groups`, `manage_api_keys`, `manage_prompt_templates`, `manage_webhooks`, `audit_log`, `emergency_unpublish`, `emergency_rollback`
+- **Admin:** `get_review_policy`, `set_review_policy`, `review_configs`, `propose_review_config`, `dry_run_review_config`, `approve_review_config`, `reject_review_config`, `rollback_review_config`, `export_review_config`, `review_list`, `review_insights`, `dismiss_review_alert`, `manage_site`, `create_section`, `manage_users`, `manage_groups`, `manage_api_keys`, `manage_prompt_templates`, `manage_webhooks`, `audit_log`, `emergency_unpublish`, `emergency_rollback`
 
 ### Delivery (development)
 
@@ -277,4 +294,4 @@ Edge personalisation (deferred), app and email channels (the registry supports t
 | `LiteCMS:Review:AnthropicApiKey` or `LITECMS_REVIEW_API_KEY` | unset: review fails closed (every draft goes to an Approver). An organisation key, not a Studio user's |
 | `LiteCMS:Review:Model` or `LITECMS_REVIEW_MODEL` | `claude-sonnet-5-5` |
 | `LiteCMS:Review:ModelTimeoutSeconds` | `90` (a slower scorer counts as unavailable) |
-| `LiteCMS:Review:RunInMcpHost` | `true` (`false` in Docker, where the Worker runs it) |
+| `LiteCMS:Review:RunInMcpHost` | `true` (both the MCP host and the Worker review; a claim stops double work) |

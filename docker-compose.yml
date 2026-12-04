@@ -17,7 +17,8 @@ x-dotnet-env: &dotnet-env
   LiteCMS__Smtp__From: ${SMTP_FROM:-litecms@localhost}
   # Agent review: AI agents score submitted drafts; passing ones auto-approve. Without a key, drafts go to an Approver.
   LiteCMS__Review__Enabled: ${LITECMS_REVIEW_ENABLED:-true}
-  LiteCMS__Review__AnthropicApiKey: ${LITECMS_REVIEW_API_KEY:-}
+  # Review key: LITECMS_REVIEW_API_KEY, or Studio's application key when that is the only one set (both from this folder's .env).
+  LiteCMS__Review__AnthropicApiKey: ${LITECMS_REVIEW_API_KEY:-${STUDIO_ANTHROPIC_API_KEY:-}}
   LiteCMS__Review__Model: ${LITECMS_REVIEW_MODEL:-claude-sonnet-5-5}
 
 services:
@@ -44,7 +45,8 @@ services:
     environment:
       <<: *dotnet-env
       Urls: http://+:5080
-      LiteCMS__Review__RunInMcpHost: "false"   # the worker runs agent review in Docker
+      # Agent review runs in both the worker and the MCP host: a claim stops them reviewing the same version twice,
+      # and a submitted draft never waits on one container being up.
     ports:
       - "5080:5080"
     volumes:
@@ -89,10 +91,12 @@ services:
       STUDIO_SECRET: ${STUDIO_SECRET:-}   # required: set it in .env (see .env.example)
       STUDIO_MODEL: ${STUDIO_MODEL:-claude-sonnet-5-5}
       STUDIO_ALLOW_API_KEY: ${STUDIO_ALLOW_API_KEY:-false}
+      STUDIO_ANTHROPIC_API_KEY: ${STUDIO_ANTHROPIC_API_KEY:-}
+      STUDIO_MONTHLY_TOKENS: ${STUDIO_MONTHLY_TOKENS:-1000000}
     ports:
       - "5090:5090"
     volumes:
-      - ./studio/data:/data         # encrypted Anthropic keys; same STUDIO_SECRET as studio/.env to keep them readable
+      - ./studio/data:/data         # encrypted AI key, usage and saved chats; same STUDIO_SECRET as studio/.env to keep the key readable
     depends_on:
       mcp: { condition: service_healthy }
     restart: unless-stopped

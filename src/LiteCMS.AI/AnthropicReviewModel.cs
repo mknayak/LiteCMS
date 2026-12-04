@@ -12,6 +12,8 @@ public sealed class AnthropicOptions
     /// <summary>Organisation key used only for agent review (never a user's Studio key).</summary>
     public string ApiKey { get; set; } = "";
     public string Model { get; set; } = "claude-sonnet-5-5";
+    /// <summary>Model for small judgement jobs (brand and terminology). Empty: use <see cref="Model"/> for everything.</summary>
+    public string SmallModel { get; set; } = "";
     public string BaseUrl { get; set; } = "https://api.anthropic.com";
     public int MaxTokens { get; set; } = 2000;
     /// <summary>Retries on rate limits and overload (429, 529, 5xx).</summary>
@@ -29,12 +31,15 @@ public sealed class AnthropicReviewModel(HttpClient http, AnthropicOptions optio
     public async Task<ReviewModelResult> ScoreAsync(ReviewModelRequest request, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(options.ApiKey)) throw new ReviewModelUnavailableException("no review API key is configured");
+        var model = request.Tier == ModelTier.Small && !string.IsNullOrWhiteSpace(options.SmallModel) ? options.SmallModel : options.Model;
         var body = new JsonObject
         {
-            ["model"] = options.Model,
+            ["model"] = model,
             ["max_tokens"] = options.MaxTokens,
-            ["temperature"] = 0,
-            ["system"] = request.System,
+            // No temperature: current models reject it ("deprecated for this model"). Consistency comes from the fixed
+            // prompts, the strict JSON reply and version-bound results instead.
+            // The system prompt holds the stable part (instructions and active rules), so the provider caches it across reviews.
+            ["system"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = request.System, ["cache_control"] = new JsonObject { ["type"] = "ephemeral" } }),
             ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = request.Prompt }),
         }.ToJsonString();
 
@@ -53,7 +58,7 @@ public sealed class AnthropicReviewModel(HttpClient http, AnthropicOptions optio
             using (res)
             {
                 var text = await res.Content.ReadAsStringAsync(ct);
-                if (res.IsSuccessStatusCode) return ReviewModelReply.Parse(Extract(text));
+                if (res.IsSuccessStatusCode) return ReviewModelReply.Parse(Extract(text)) with { Usage = Usage(text), Model = "anthropic:" + model };
                 var retryable = res.StatusCode is HttpStatusCode.TooManyRequests or (HttpStatusCode)529 || (int)res.StatusCode >= 500;
                 if (retryable && attempt < options.MaxRetries)
                 {
@@ -83,6 +88,18 @@ public sealed class AnthropicReviewModel(HttpClient http, AnthropicOptions optio
             return text;
         }
         catch (JsonException ex) { throw new ReviewModelUnavailableException("the AI provider's reply was not JSON", ex); }
+    }
+
+    private static ReviewUsage? Usage(string responseJson)
+    {
+        try
+        {
+            var u = JsonNode.Parse(responseJson)?["usage"];
+            if (u is null) return null;
+            static int I(JsonNode? n) => int.TryParse(n?.ToString(), out var i) ? i : 0;
+            return new ReviewUsage(I(u["input_tokens"]), I(u["output_tokens"]), I(u["cache_read_input_tokens"]), I(u["cache_creation_input_tokens"]));
+        }
+        catch { return null; }
     }
 
     private static string ErrorMessage(string body)

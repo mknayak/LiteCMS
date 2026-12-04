@@ -28,6 +28,10 @@ export const config = {
   model: process.env.STUDIO_MODEL ?? "claude-sonnet-5-5",
   maxTurns: num("STUDIO_MAX_TURNS", 40),
   taskBudgetUsd: num("STUDIO_TASK_BUDGET_USD", 2),
+  /** The application's Anthropic key; an Admin can also set (and override) it in Studio's Admin settings. */
+  appKey: (process.env.STUDIO_ANTHROPIC_API_KEY ?? "").trim(),
+  /** Default monthly allowance per user, in billing-weighted tokens. Admins can change it and set per-user allowances. */
+  monthlyTokens: num("STUDIO_MONTHLY_TOKENS", 1_000_000),
   dataDir: resolve(process.cwd(), process.env.STUDIO_DATA ?? "data"),
   webDist: resolve(process.cwd(), "dist/web"),
   /** Where browsers reach Studio (the OAuth redirect goes to <publicUrl>/api/oauth/callback). In dev with Vite: http://localhost:5173. */

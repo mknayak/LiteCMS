@@ -26,7 +26,11 @@ public sealed record SubmitInput(string Item, string? Note = null, DateTimeOffse
 /// <summary>submit_for_approval: moves a draft to pending approval. Schema errors block submission; warnings travel with it.</summary>
 public sealed class SubmitForApproval(CmsContext ctx)
 {
-    public async Task<WriteResult<CheckResult>> ExecuteAsync(CallerContext caller, SubmitInput input, WriteOptions opts, CancellationToken ct = default)
+    public Task<WriteResult<CheckResult>> ExecuteAsync(CallerContext caller, SubmitInput input, WriteOptions opts, CancellationToken ct = default) =>
+        ExecuteAsync(caller, input, opts, allowAgentReview: true, ct);
+
+    /// <summary>Bootstrap seeds demo content through the plain approval path (nothing to review yet, and no model may be configured).</summary>
+    internal async Task<WriteResult<CheckResult>> ExecuteAsync(CallerContext caller, SubmitInput input, WriteOptions opts, bool allowAgentReview, CancellationToken ct)
     {
         await using var s = await ctx.Store.OpenAsync(ct);
         var (item, version) = await Load.TargetAsync(s, caller, input.Item, Permission.SubmitForApproval, i => i.LatestVersionId, ct, input.Site);
@@ -43,7 +47,7 @@ public sealed class SubmitForApproval(CmsContext ctx)
 
         // Agent review: AI agents score the draft against its brief and the site's standards before any person sees it.
         var site = await s.Sites.GetAsync(item.SiteId, ct) ?? throw CmsException.NotFound("Site", item.SiteId);
-        var review = ctx.ReviewPolicyFor(site).Enabled;
+        var review = allowAgentReview && ctx.ReviewPolicyFor(site).Enabled;
         if (review && Review.ContentBrief.Parse(version.Brief).MissingForReview() is { Count: > 0 } missing)
             throw CmsException.Invalid("AI review scores the draft against its brief, and the brief is incomplete.",
                 "Ask the author what this is for, save it with set_brief (purpose, key points, audience, call to action, sources), then submit again.", missing);

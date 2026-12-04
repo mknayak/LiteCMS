@@ -127,6 +127,45 @@ public sealed class AdminTools(IHttpContextAccessor http, IStore store, CmsConte
     public Task<string> SetReviewPolicy(string site, [Description("Merge patch for the review settings.")] JsonElement patch, bool dry_run = false, string? idempotency_key = null) =>
         Write("set_review_policy", dry_run, idempotency_key, (c, o) => new SetReviewPolicy(ctx).ExecuteAsync(c, new SetReviewPolicyInput(site, Obj(patch)!), o));
 
+    [McpServerTool(Name = "review_configs", ReadOnly = true), Description("Every version of the site's agent review rules and brand/policy standards (draft, active, retired, rejected), newest first, with what applies now. kind: rules, brand or policy (omit for all).")]
+    public Task<string> ReviewConfigs(string site, string? kind = null) => Read(c => new ListReviewConfigs(ctx).ExecuteAsync(c, site, kind));
+
+    [McpServerTool(Name = "propose_review_config"), Description("Proposes a new version (a draft) of the review rules or the brand/policy standards. kind=rules: body is the full rules JSON, or patch merges into the current rules (thresholds, manual_approval, minor_edit_words, token_budget, shared_usage_limit, allowed_link_domains, product_names, dimensions, spot_check_rate). kind=brand|policy: body/patch with sources [{ name, kind: guide|terms|policy, text } or { ref: \"/data/...\" }] are prepared by code into numbered rules, preferred_terms [{use, not}], banned_terms, key_facts [{fact, value, unit, valid_until, source, match}] and ~300-word passages; you can also write rules, terms, names, domains and key_facts directly. A draft needs a dry run, then a different Admin's approval.")]
+    public Task<string> ProposeReviewConfig(string site, [Description("rules, brand or policy")] string kind, JsonElement? body = null, JsonElement? patch = null, string? note = null,
+        bool dry_run = false, string? idempotency_key = null) =>
+        Write("propose_review_config", dry_run, idempotency_key, (c, o) => new ProposeReviewConfig(ctx).ExecuteAsync(c, new ProposeReviewConfigInput(site, kind, Obj(body), Obj(patch), note), o));
+
+    [McpServerTool(Name = "dry_run_review_config"), Description("Runs a draft review config beside the active one on recent pages (default 20, plus any item ids or paths you list) and shows which results would change and the prompt size. Uses recorded scores and code checks: no AI tokens. Required before approval.")]
+    public Task<string> DryRunReviewConfig(string config_id, string[]? items = null, int sample = 20, string? idempotency_key = null) =>
+        Write("dry_run_review_config", false, idempotency_key, (c, o) => new DryRunReviewConfig(ctx).ExecuteAsync(c, new DryRunInput(config_id, items, sample), o));
+
+    [McpServerTool(Name = "approve_review_config"), Description("Activates a draft review config after its dry run. A different Admin from the one who proposed it must approve; needs a recent sign-in (step-up). Earlier reviews keep the version they used.")]
+    public Task<string> ApproveReviewConfig(string config_id, bool dry_run = false, string? idempotency_key = null) =>
+        Write("approve_review_config", dry_run, idempotency_key, (c, o) => new ApproveReviewConfig(ctx).ExecuteAsync(c, new ConfigDecisionInput(config_id), o));
+
+    [McpServerTool(Name = "reject_review_config"), Description("Closes a draft review config without activating it.")]
+    public Task<string> RejectReviewConfig(string config_id, string? reason = null, bool dry_run = false, string? idempotency_key = null) =>
+        Write("reject_review_config", dry_run, idempotency_key, (c, o) => new RejectReviewConfig(ctx).ExecuteAsync(c, new ConfigDecisionInput(config_id, reason), o));
+
+    [McpServerTool(Name = "rollback_review_config"), Description("Restores the previously active version of the review rules or a standards set (kind: rules, brand or policy). One action, audited; needs step-up.")]
+    public Task<string> RollbackReviewConfig(string site, string kind, bool dry_run = false, string? idempotency_key = null) =>
+        Write("rollback_review_config", dry_run, idempotency_key, (c, o) => new RollbackReviewConfig(ctx).ExecuteAsync(c, site, kind, o));
+
+    [McpServerTool(Name = "export_review_config", ReadOnly = true), Description("The site's active review rules and brand/policy standards as one JSON document (plus the deployment's guardrails), for keeping in git or copying to another site. To import, call propose_review_config with each part as body; it then needs a dry run and a second Admin's approval like any change.")]
+    public Task<string> ExportReviewConfig(string site) => Read(c => new ExportReviewConfig(ctx).ExecuteAsync(c, site));
+
+    [McpServerTool(Name = "review_list", ReadOnly = true), Description("Every agent review on the site, newest first: outcome, change classes, failed dimensions, author, tokens and whether AI was used. Filters: outcome (auto_approved, awaiting_approval, returned, superseded), change_class (e.g. \"Text edit with a claim\"), dimension (intent, brand, policy, ui: failed), author (user id), since (ISO date).")]
+    public Task<string> ReviewList(string site, string? outcome = null, string? change_class = null, string? dimension = null, string? author = null,
+        DateTimeOffset? since = null, int take = 100) =>
+        Read(c => new ListReviews(ctx).ExecuteAsync(c, new ReviewListInput(site, outcome, change_class, dimension, author, since, take)));
+
+    [McpServerTool(Name = "review_insights", ReadOnly = true), Description("Agent review health over the last N days: outcomes, AI-free share, tokens per review and this month, return rate per change class and dimension, spot-check disagreement, and open alerts (disagreement over 10%, return rate doubling after an activation, reviews over budget).")]
+    public Task<string> ReviewInsights(string site, int days = 30) => Read(c => new GetReviewInsights(ctx).ExecuteAsync(c, site, days));
+
+    [McpServerTool(Name = "dismiss_review_alert"), Description("Dismisses an open review alert after you've looked at it.")]
+    public Task<string> DismissReviewAlert(string site, string alert_id, string? idempotency_key = null) =>
+        Write("dismiss_review_alert", false, idempotency_key, (c, o) => new DismissReviewAlert(ctx).ExecuteAsync(c, site, alert_id, o));
+
     [McpServerTool(Name = "manage_site"), Description("Creates a site (action=create; adds /web, /data and default Authors/Approvers/Developers/Admins groups) or updates one (action=update). settings is merged: { layout: { nav, footer }, theme: { accent }, policy: { banned_terms } }.")]
     public Task<string> ManageSite([Description("create or update")] string action, string key, string? name = null, string[]? domains = null, string[]? locales = null,
         string? default_locale = null, JsonElement? settings = null, bool dry_run = false, string? idempotency_key = null) =>
@@ -228,4 +267,18 @@ public sealed class AdminTools(IHttpContextAccessor http, IStore store, CmsConte
             });
 
     private static async Task<object> Box<T>(Task<T> t) => (await t)!;
+}
+
+/// <summary>Review records: Approvers act on reviews and Admins run the review process, so both read them.</summary>
+[McpServerToolType, ToolProfile(Role.Approver, Role.Admin)]
+public sealed class ReviewRecordTools(IHttpContextAccessor http, IStore store, CmsContext ctx) : ToolBase(http, store)
+{
+    [McpServerTool(Name = "review_record", ReadOnly = true), Description("One agent review in full: outcome and why, change class and signals, checks run and skipped (with why), each dimension's score, threshold and model, each check's evidence, source and reasoning, the rules/standards versions used, tokens and timeline. run_id from review_list, get_review or the approval queue.")]
+    public Task<string> ReviewRecord(string run_id) => Read(c => new GetReviewRecord(ctx).ExecuteAsync(c, run_id));
+
+    [McpServerTool(Name = "explain_review_check"), Description("Gets the full reasoning for one model-scored check of a review (re-runs only that check; its tokens are recorded on the review). Code checks already explain themselves.")]
+    public Task<string> ExplainReviewCheck(string run_id, [Description("intent, brand or policy")] string dimension, [Description("The check's name as review_record shows it.")] string check,
+        string? idempotency_key = null) =>
+        Write("explain_review_check", false, idempotency_key, (c, o) => new ExplainReviewCheck(ctx).ExecuteAsync(c, new ExplainInput(run_id, dimension, check), o));
+
 }

@@ -112,6 +112,10 @@ public sealed class AuthorTools(IHttpContextAccessor http, IStore store, CmsCont
         [Description(DryRun)] bool dry_run = false, [Description(Idem)] string? idempotency_key = null) =>
         Write("withdraw_submission", dry_run, idempotency_key, (c, o) => new WithdrawSubmission(ctx).ExecuteAsync(c, item, o, site));
 
+    [McpServerTool(Name = "rerun_review"), Description("Re-runs AI review on a version that went to an Approver only because AI scoring was unavailable (no key, provider error, timeout), e.g. after the review key was fixed. Works for the author or an Approver.")]
+    public Task<string> RerunReview(string item, string? site = null, [Description(DryRun)] bool dry_run = false, [Description(Idem)] string? idempotency_key = null) =>
+        Write("rerun_review", dry_run, idempotency_key, (c, o) => new RerunReview(ctx).ExecuteAsync(c, item, o, site));
+
     [McpServerTool(Name = "request_schema"), Description("Files a request to the site's developers when no schema, component or zone fits. The AI must not try to create schemas for authors.")]
     public Task<string> RequestSchema(string site, [Description("What is missing, in one line.")] string summary, [Description("Example content, fields needed, where it should be allowed.")] string? detail = null,
         [Description(DryRun)] bool dry_run = false, [Description(Idem)] string? idempotency_key = null) =>

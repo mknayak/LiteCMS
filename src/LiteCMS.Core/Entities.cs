@@ -104,6 +104,8 @@ public sealed class ItemVersion
     public string? ApprovedBy { get; set; }
     /// <summary>The author's brief as JSON (audience, purpose, key points, call to action, sources, dates). Intent is scored against it.</summary>
     public string Brief { get; set; } = "{}";
+    /// <summary>Per-block content hashes ({ block id: hash }), computed at save. The change classifier recognises unchanged blocks by them.</summary>
+    public string BlockHashes { get; set; } = "{}";
     public ItemVersion Clone() => (ItemVersion)MemberwiseClone();
 }
 
@@ -547,5 +549,74 @@ public sealed class ReviewRun
     public string? SpotCheckBy { get; set; }
     public string? SpotCheckNote { get; set; }
     public DateTimeOffset? SpotCheckAt { get; set; }
+    /// <summary>What was checked and why: change classes and signals, checks run and skipped, tokens, models (review_scope in the design).</summary>
+    public string Scope { get; set; } = "{}";
+    /// <summary>The config versions used: { "rules": 3, "brand": 2, "policy": 1 }.</summary>
+    public string Standards { get; set; } = "{}";
+    /// <summary>Tokens this review used (provider-reported), including Explain re-runs.</summary>
+    public int Tokens { get; set; }
     public ReviewRun Clone() => (ReviewRun)MemberwiseClone();
+}
+
+/// <summary>What a review config version governs: the review rules, or the brand or policy standards.</summary>
+public enum ReviewConfigKind { Rules, Brand, Policy }
+
+/// <summary>Draft → (dry run) → approved by a different Admin → active → retired. Rejected drafts stay for the record.</summary>
+public enum ReviewConfigStatus { Draft, Active, Retired, Rejected }
+
+/// <summary>
+/// One version of a site's review rules or standards. Changes go through a workflow like content:
+/// proposed, dry-run against real pages, approved by someone else, then active and monitored.
+/// </summary>
+public sealed class ReviewConfig
+{
+    public string Id { get; set; } = Ids.New("rcf");
+    public string SiteId { get; set; } = "";
+    public ReviewConfigKind Kind { get; set; }
+    public int Version { get; set; }
+    public ReviewConfigStatus Status { get; set; } = ReviewConfigStatus.Draft;
+    /// <summary>Rules: the review policy JSON. Standards: prepared rules, terms, names, domains, key facts, passages and sources.</summary>
+    public string Body { get; set; } = "{}";
+    public string? Note { get; set; }
+    public string ProposedBy { get; set; } = "";
+    public DateTimeOffset ProposedAt { get; set; }
+    public string? ApprovedBy { get; set; }
+    public DateTimeOffset? ApprovedAt { get; set; }
+    public DateTimeOffset? ActivatedAt { get; set; }
+    public DateTimeOffset? RetiredAt { get; set; }
+    public string? DryRunId { get; set; }
+    public string? RejectedReason { get; set; }
+    public ReviewConfig Clone() => (ReviewConfig)MemberwiseClone();
+}
+
+/// <summary>A comparison of a draft config with the active one on a sample of pages.</summary>
+public sealed class ReviewDryRun
+{
+    public string Id { get; set; } = Ids.New("dry");
+    public string SiteId { get; set; } = "";
+    public string ConfigId { get; set; } = "";
+    public string CreatedBy { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; }
+    /// <summary>JSON: { pages: [...], changed: n, tokens_active, tokens_draft }.</summary>
+    public string Result { get; set; } = "{}";
+    public ReviewDryRun Clone() => (ReviewDryRun)MemberwiseClone();
+}
+
+/// <summary>Raised when reviews drift: spot-check disagreement, a jump in returns after an activation, or reviews over budget.</summary>
+public sealed class ReviewAlert
+{
+    public string Id { get; set; } = Ids.New("ral");
+    public string SiteId { get; set; } = "";
+    /// <summary>spot_check_disagreement, return_rate_jump, over_budget.</summary>
+    public string Kind { get; set; } = "";
+    public double Measure { get; set; }
+    public double Threshold { get; set; }
+    public string Detail { get; set; } = "";
+    /// <summary>JSON array of review run ids behind the alert.</summary>
+    public string RunIds { get; set; } = "[]";
+    public string? ConfigId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public string? DismissedBy { get; set; }
+    public DateTimeOffset? DismissedAt { get; set; }
+    public ReviewAlert Clone() => (ReviewAlert)MemberwiseClone();
 }

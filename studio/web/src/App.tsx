@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import {
   api, type Checks, type DiffEntry, type DimensionView, type ReviewStatus, type ReviewView, type ItemDetail, type ItemSummary, type Me, type Pointer, type Prompt, type TaskEvent, type TreeNode,
 } from "./api";
+import { AdminConsole } from "./AdminConsole";
 
 export function App() {
   const [me, setMe] = useState<Me | null | undefined>(undefined);
@@ -67,7 +68,8 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
   const [site, setSite] = useState(() => readStore("studio.site") ?? sites[0]?.site ?? "");
   const roles = useMemo(() => [...new Set([...me.globalRoles, ...(sites.find((s) => s.site === site)?.roles ?? [])])], [me, site, sites]);
   const canApprove = roles.includes("approver") || roles.includes("admin");
-  const [mode, setMode] = useState<"author" | "approver">("author");
+  const isSiteAdmin = roles.includes("admin");
+  const [mode, setMode] = useState<"author" | "approver" | "admin">("author");
   const [pane, setPane] = useState<Pane>("chat");
   const [prompts, setPrompts] = useState<Prompt[]>([]);
   const [work, setWork] = useState<any>(null);
@@ -85,13 +87,19 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
   const [treeTick, setTreeTick] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [navCollapsed, setNavCollapsed] = useState(() => readStore("studio.navCollapsed") === "1");
+  // One chat per page: the item the current chat is about (null = a general question until it leads to a page).
+  const [chatItem, setChatItemState] = useState<string | null>(null);
+  const chatItemRef = useRef<string | null>(null);
+  const setChatItem = (v: string | null) => { chatItemRef.current = v; setChatItemState(v); };
+  const [saved, setSaved] = useState<SavedChat | null>(null);
+  const [usageSt, setUsageSt] = useState<UsageStatus | null>(me.usage ?? null);
   useEffect(() => { writeStore("studio.navCollapsed", navCollapsed ? "1" : "0"); }, [navCollapsed]);
   const source = useRef<EventSource | null>(null);
   const openRef = useRef<string | null>(null);
   openRef.current = openItem;
 
   useEffect(() => { writeStore("studio.site", site); }, [site]);
-  useEffect(() => { if (!canApprove) setMode("author"); }, [canApprove]);
+  useEffect(() => { if (!canApprove || (mode === "admin" && !isSiteAdmin)) setMode("author"); }, [canApprove, isSiteAdmin, mode]);
   useEffect(() => { if (!notice || notice.stepUp) return; const t = setTimeout(() => setNotice(null), 4000); return () => clearTimeout(t); }, [notice]);
 
   const refreshWork = useCallback(() => {
@@ -105,13 +113,28 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
     catch (e) { setDetailError((e as Error).message); }
   }, [site]);
 
+  /** Moving to another page ends the current chat (it's saved for that page, not resent) and shows this page's last chat, if any. */
+  const switchChat = useCallback(async (item: string | null) => {
+    source.current?.close();
+    source.current = null;
+    const old = taskRef.current;
+    if (old) await api(`/api/tasks/${old}`, { method: "DELETE" }).catch(() => {});
+    setTaskId(null);
+    setBusy(false);
+    setChat([]);
+    setSaved(null);
+    setChatItem(item);
+    if (item) api<SavedChat | null>(`/api/chats?site=${encodeURIComponent(site)}&item=${encodeURIComponent(item)}`).then((c) => { if (chatItemRef.current === item) setSaved(c); }).catch(() => {});
+  }, [site]);
+
   const open = useCallback((item: string, opts?: { point?: boolean; label?: string }) => {
     setOpenItem(item);
     setTaskChanges(null);
     void loadItem(item);
+    if (item !== chatItemRef.current) void switchChat(item);
     if (opts?.point !== false) setPointers((p) => [...p.filter((x) => !x.key.startsWith("item:")), itemPointer(item, opts?.label ?? item)]);
     setPane("canvas");
-  }, [loadItem]);
+  }, [loadItem, switchChat]);
 
   // When the item loads, give the item pointer its real name and URL.
   useEffect(() => {
@@ -149,10 +172,14 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
       case "confirm_resolved":
         setChat((c) => c.map((i) => (i.kind === "confirm" && i.id === e.id ? { ...i, state: e.allowed ? "allowed" : "declined" } : i)));
         break;
+      case "bound": setChatItem(e.item); break;
+      case "usage": setUsageSt(e); if (e.warn && !e.blocked) setNotice({ text: `You've used ${e.percent}% of this month's AI allowance.` }); break;
       case "panel":
         if (e.kind === "focus") {
           const item = String(e.data?.item ?? "");
           if (!item) break;
+          // This chat is about one page; other items it touched only refresh the navigator.
+          if (chatItemRef.current && item !== chatItemRef.current) { setTreeTick((t) => t + 1); refreshWork(); break; }
           if (item !== openRef.current) { setOpenItem(item); setTaskChanges(null); }
           void loadItem(item);
           if (e.data?.write) { setTreeTick((t) => t + 1); refreshWork(); }
@@ -177,6 +204,9 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
     source.current = es;
   };
 
+  const taskRef = useRef<string | null>(null);
+  taskRef.current = taskId;
+
   const closeTask = async () => {
     source.current?.close();
     source.current = null;
@@ -188,12 +218,17 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
   const startTask = async (body: Record<string, unknown>) => {
     setError("");
     if (taskId) await closeTask();
-    setChat([]);
+    // Continuing a saved chat keeps it on screen; the AI gets only a short summary of it.
+    const cont = !!saved && body.continue !== false;
+    setChat(cont && saved ? [...savedItems(saved), { kind: "info", text: "Continuing: the AI got a short summary of the chat above, not all of it." }] : []);
+    setSaved(null);
+    body = { ...body, item: chatItemRef.current, continue: cont };
     setBusy(true);
     setMode("author");
     setPane("chat");
     try {
-      const { id } = await api<{ id: string }>("/api/tasks", { body: { site, ...body } });
+      const { id, usage: u } = await api<{ id: string; usage?: UsageStatus }>("/api/tasks", { body: { site, ...body } });
+      if (u) setUsageSt(u);
       setTaskId(id);
       listen(id);
     } catch (e) {
@@ -209,6 +244,7 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
     if (!taskId) return startTask({ text: full });
     setBusy(true);
     await api(`/api/tasks/${taskId}/messages`, { body: { text: full } }).catch((e) => { setBusy(false); setError((e as Error).message); });
+    setError("");
   };
 
   const confirm = (id: string, allow: boolean) => taskId && api(`/api/tasks/${taskId}/confirm`, { body: { id, allow } });
@@ -237,13 +273,19 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
   };
 
   const point = (p: Pointer) => { setPointers((list) => [...list.filter((x) => x.key !== p.key && !x.key.startsWith("block:")), p]); setPane("chat"); };
-  const newChat = () => { void closeTask(); setChat([]); setPointers((p) => p.filter((x) => x.key.startsWith("item:"))); };
+  const newChat = () => { void closeTask(); setChat([]); setSaved(null); setPointers((p) => p.filter((x) => x.key.startsWith("item:"))); };
+  const startFresh = () => {
+    const item = chatItemRef.current;
+    setSaved(null);
+    void api(`/api/chats?site=${encodeURIComponent(site)}${item ? `&item=${encodeURIComponent(item)}` : ""}`, { method: "DELETE" }).catch(() => {});
+  };
+  const chatAbout = chatItem && detail?.item.id === chatItem ? `“${detail.item.name}”` : chatItem ? "this page" : null;
 
   return (
     <div className={`studio ${mode}`}>
       <header className="top">
         <span className="brand">LiteCMS <b>Studio</b></span>
-        <select aria-label="Site" value={site} onChange={(e) => { setSite(e.target.value); void closeTask(); setChat([]); setDetail(null); setOpenItem(null); setPointers([]); }}>
+        <select aria-label="Site" value={site} onChange={(e) => { setSite(e.target.value); void closeTask(); setChat([]); setSaved(null); setChatItem(null); setDetail(null); setOpenItem(null); setPointers([]); }}>
           {sites.map((s) => <option key={s.site} value={s.site}>{s.name}</option>)}
         </select>
         <span className="sp" />
@@ -253,6 +295,7 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
             <button className={mode === "approver" ? "on" : ""} onClick={() => setMode("approver")}>
               Approver{work?.queue?.length ? ` (${work.queue.length})` : ""}
             </button>
+            {isSiteAdmin && <button className={mode === "admin" ? "on" : ""} onClick={() => setMode("admin")}>Admin</button>}
           </div>
         )}
         <button className="btn ghost hide-sm" onClick={() => setShowSettings(true)}>Settings</button>
@@ -272,11 +315,17 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
               collapsed={navCollapsed} onCollapse={setNavCollapsed} onOpen={(id, name) => open(id, { label: name })} />
             <section className={`pane chat-pane ${pane === "chat" ? "show" : ""}`}>
               <div className="ph">
-                <h2>Chat</h2><span className="sp" />
+                <div className="grow"><h2>Chat</h2><div className="meta">{chatAbout ? `About ${chatAbout} · opening another page starts a new chat` : "General · it follows the first page it opens"}</div></div>
+                {usageSt && <button className={`chip usage-chip ${usageSt.blocked ? "blocked" : usageSt.warn ? "warn" : ""}`} title={`${usageSt.used.toLocaleString()} of ${usageSt.allowance.toLocaleString()} tokens this month`}
+                  onClick={() => setShowSettings(true)}>{fmtTokens(usageSt.used)} / {fmtTokens(usageSt.allowance)}</button>}
                 {busy && taskId && <button className="chip" onClick={() => api(`/api/tasks/${taskId}/interrupt`, { method: "POST" })}>Stop</button>}
                 {(taskId || chat.length > 0) && <button className="chip" onClick={newChat}>New chat</button>}
               </div>
-              {chat.length === 0
+              {usageSt?.blocked && <div className="error banner">You've used this month's AI allowance. It resets on {usageSt.resetsOn}, or an Admin can raise it in Settings.</div>}
+              {me.aiReady === false && <div className="error banner">Studio has no AI key yet. A global Admin adds it in Settings → AI key and allowances.</div>}
+              {chat.length === 0 && saved
+                ? <SavedChatView chat={saved} onContinue={() => setChat([...savedItems(saved), { kind: "info", text: "Continue below: the AI gets a short summary of this chat, not all of it." }])} onFresh={startFresh} />
+                : chat.length === 0
                 ? <Start prompts={prompts} siteName={sites.find((s) => s.site === site)?.name ?? site} onPrompt={usePrompt} onSend={send} />
                 : <Chat items={chat} busy={busy} onConfirm={confirm} onSend={send} />}
               {error && <div className="error banner">{error}</div>}
@@ -288,6 +337,8 @@ function Studio({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
               onAsk={(text) => { setPane("chat"); void send(text); }} onSettled={afterChange} />
           </div>
         </>
+      ) : mode === "admin" ? (
+        <AdminConsole site={site} meId={me.user.id} onOpenPage={(id, name) => { setMode("author"); open(id, { label: name }); }} />
       ) : (
         <Approver site={site} queue={work?.queue ?? []} spots={work?.spots ?? null} onAct={act}
           onAskAi={(item) => startTask({ text: `Review the submission for ${item}: summarise what changed, the check results and which live pages are affected. Don't approve until I say so.` })} />
@@ -524,6 +575,28 @@ function Start({ prompts, siteName, onPrompt, onSend }: { prompts: Prompt[]; sit
   );
 }
 
+type SavedChat = { site: string; item: string | null; title: string; updatedAt: string; lines: Array<{ kind: "user" | "assistant" | "tool" | "info"; text: string; ok?: boolean }> };
+type UsageStatus = { used: number; allowance: number; percent: number; warn: boolean; blocked: boolean; resetsOn: string };
+
+function savedItems(c: SavedChat): ChatItem[] {
+  return c.lines.map((l, i): ChatItem => l.kind === "tool"
+    ? { kind: "tool", id: `saved-${i}`, name: "", summary: l.text, status: l.ok === false ? "error" : "ok" }
+    : l.kind === "info" ? { kind: "info", text: l.text, tone: "error" } : { kind: l.kind, text: l.text });
+}
+
+function SavedChatView({ chat, onContinue, onFresh }: { chat: SavedChat; onContinue: () => void; onFresh: () => void }) {
+  return (
+    <div className="scrolly saved">
+      <div className="saved-head">
+        <div><b>Your last chat about this page</b><small className="muted"> · {new Date(chat.updatedAt).toLocaleString()}</small></div>
+        <p className="small muted">Saved, not sent to the AI. Continue it (the AI gets a short summary) or start fresh.</p>
+        <div className="actions flat"><button className="btn pri" onClick={onContinue}>Continue</button><button className="btn ghost" onClick={onFresh}>Start fresh</button></div>
+      </div>
+      <Chat items={savedItems(chat)} busy={false} onConfirm={() => {}} onSend={() => {}} />
+    </div>
+  );
+}
+
 function Chat({ items, busy, onConfirm, onSend }: { items: ChatItem[]; busy: boolean; onConfirm: (id: string, allow: boolean) => void; onSend: (text: string) => void }) {
   const end = useRef<HTMLDivElement>(null);
   // Braces matter: scrollIntoView returns a Promise in current browsers, and an effect's return value is its cleanup.
@@ -725,6 +798,10 @@ function Canvas({ visible, detail, error, openItem, roles, taskChanges, pointers
             <ConfirmButton label="Withdraw" confirm="Pull it back to draft?" onYes={() => onAct("withdraw", { item: item.id }, "Withdrawn to draft.")} />
           )}
           {state === "in_review" && <span className="meta"><span className="spin" /> AI agents reviewing v{latest?.versionNo}…</span>}
+          {state === "pending_approval" && (isAuthor || isApprover) && detail?.review?.latest?.dimensions?.some((d) => d.error) && (
+            <ConfirmButton label="Run AI review again" confirm="Send this version back through AI review? Use it once the review key or provider problem is fixed."
+              onYes={async () => { const ok = await onAct("rerun_review", { item: item.id }, "Sent back to AI review."); if (ok) setTab("review"); return ok; }} />
+          )}
           {state === "pending_approval" && <span className="meta">Waiting for an Approver</span>}
           {isApprover && !!live && (
             <ConfirmButton danger label="Unpublish" confirm={`Take ${item.url ?? item.name} down?`} onYes={() => onAct("unpublish", { item: item.id }, "Unpublished.")} />
@@ -1009,7 +1086,15 @@ function verdictOf(status: ReviewStatus): { cls: string; title: string; text: st
     const n = r.dimensions.reduce((a, d) => a + d.checks.filter((c) => !c.passed).length + (d.score != null && d.threshold != null && d.score < d.threshold && !d.skipped ? 1 : 0), 0);
     return { cls: "v-ret", title: "Returned (by AI Agent)", text: `${r.reason ?? `${n} problem(s)`}. Fix them, then submit again; the agents re-run on the new version.` };
   }
-  if (r.outcome === "awaiting_approval") return { cls: "v-await", title: "Passed · waiting for an Approver", text: `${r.reason ?? ""}.` };
+  if (r.outcome === "awaiting_approval") {
+    // Only say "passed" when every check that ran passed; an unavailable scorer is not a pass.
+    const unscored = r.dimensions.some((d) => d.error);
+    const title = unscored ? "Not scored by AI · waiting for an Approver" : "Passed · waiting for an Approver";
+    const fix = unscored && /no AI provider/i.test(r.reason ?? "")
+      ? " To turn AI review on, set LITECMS_REVIEW_API_KEY in LiteCMS's .env (the review key is separate from Studio's AI key) and restart the mcp and worker containers."
+      : "";
+    return { cls: "v-await", title, text: `${r.reason ?? ""}.${fix}` };
+  }
   if (r.outcome === "superseded") return { cls: "v-await", title: "Result discarded", text: r.reason ?? "The version changed while it was reviewed." };
   if (r.status === "failed") return { cls: "v-await", title: "Review failed", text: `${r.reason ?? ""} It will run again.` };
   return { cls: "v-ok", title: `Auto-approved by AI Agent · v${r.versionNo}`, text: "Every sub-check passed and this content needs no sign-off." };
@@ -1055,7 +1140,7 @@ function Dimension({ d }: { d: DimensionView }) {
       <header>
         <div><h4>{name}</h4><small>{q}</small></div>
         <div className="sc">
-          {d.skipped ? <small>Skipped: intent failed</small>
+          {d.skipped ? <small>{d.note ?? "Not checked"}</small>
             : d.error ? <small className="warn-t">Scorer unavailable</small>
             : d.score != null ? <><b className={d.passed ? "ok-t" : "bad-t"}>{d.score}</b><small>threshold {d.threshold}{below ? " · too low" : ""}</small></>
             : <><b className={d.passed ? "ok-t" : "bad-t"}>{d.checks.filter((c) => c.passed).length}/{d.checks.length}</b><small>rules · run as code</small></>}
@@ -1138,49 +1223,120 @@ function SpotCheckList({ spots, onAct }: { spots: any; onAct: (action: string, b
 // Settings and prompt placeholders (unchanged behaviour)
 // ------------------------------------------------------------------------------------------------------------------
 
+type SettingsTab = "you" | "ai" | "review";
+
 function Settings({ site, email, onSignOut, onClose }: { site: string; email: string; onSignOut: () => void; onClose: () => void }) {
   const [s, setS] = useState<any>(null);
-  const [mine, setMine] = useState("");
-  const [siteKey, setSiteKey] = useState("");
-  const [msg, setMsg] = useState("");
-  const load = useCallback(() => api("/api/settings?site=" + encodeURIComponent(site)).then(setS), [site]);
-  useEffect(() => { void load(); }, [load]);
-  const save = async (path: string, body: object) => {
-    setMsg("");
-    try { await api(path, { method: "PUT", body }); setMine(""); setSiteKey(""); await load(); setMsg("Saved."); }
-    catch (e) { setMsg((e as Error).message); }
-  };
+  const [tab, setTab] = useState<SettingsTab>("you");
+  useEffect(() => { api("/api/settings?site=" + encodeURIComponent(site)).then(setS).catch(() => setS(null)); }, [site]);
+  const tabs: Array<[SettingsTab, string]> = [["you", "You"], ...(s?.isStudioAdmin ? [["ai", "AI key and allowances"] as [SettingsTab, string]] : []),
+    ...(s?.isSiteAdmin ? [["review", "Agent review"] as [SettingsTab, string]] : [])];
+  // Agent review rules and standards are versioned now; they live in the Admin console, not here.
   return (
     <div className="modal" onClick={onClose}>
-      <div className="card" onClick={(e) => e.stopPropagation()}>
+      <div className="card wide" onClick={(e) => e.stopPropagation()}>
         <h2>Settings</h2>
-        {!s ? <p className="muted">Loading…</p> : (
-          <>
-            <h3>Your Anthropic key</h3>
-            <p className="small muted">{s.user.set ? `Set (${s.user.hint}). Used instead of the site key.` : "Not set; tasks use the site key."}</p>
-            <div className="row">
-              <input type="password" placeholder="sk-ant-…" value={mine} onChange={(e) => setMine(e.target.value)} />
-              <button className="btn pri" onClick={() => save("/api/settings/my-key", { apiKey: mine })} disabled={!mine}>Save</button>
-              {s.user.set && <button className="btn ghost" onClick={() => save("/api/settings/my-key", { apiKey: "" })}>Remove</button>}
-            </div>
-            <h3>Site key for “{site}”</h3>
-            <p className="small muted">{s.site.set ? `Set by ${s.site.setBy} (${s.site.hint}).` : "Not set."}</p>
-            {s.canSetSiteKey ? (
-              <div className="row">
-                <input type="password" placeholder="sk-ant-…" value={siteKey} onChange={(e) => setSiteKey(e.target.value)} />
-                <button className="btn pri" onClick={() => save("/api/settings/site-key", { site, apiKey: siteKey })} disabled={!siteKey}>Save</button>
-                {s.site.set && <button className="btn ghost" onClick={() => save("/api/settings/site-key", { site, apiKey: "" })}>Remove</button>}
-              </div>
-            ) : <p className="small muted">Only a site Admin can set it.</p>}
-            <p className="small muted">Model {s.model} · up to {s.maxTurns} turns and ${s.taskBudgetUsd} per task. {s.note}</p>
-            {msg && <p className="small">{msg}</p>}
-          </>
+        {tabs.length > 1 && (
+          <nav className="ctabs flat" role="tablist">
+            {tabs.map(([t, l]) => <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{l}</button>)}
+          </nav>
         )}
+        <div className="settings-body">
+          {!s ? <p className="muted">Loading…</p>
+            : tab === "you" ? <YouSettings s={s} />
+            : tab === "ai" ? <AiAdmin />
+            : <div><h3>Agent review moved to the Admin console</h3>
+                <p className="small muted">Rules and brand/policy standards are versioned: propose a change, dry-run it on recent pages, and a different Admin approves it.
+                  Every review is explained there too. Switch to <b>Admin</b> at the top of Studio.</p></div>}
+        </div>
         <div className="actions"><button className="btn ghost" onClick={onClose}>Close</button><span className="sp" /><span className="meta">{email}</span><button className="btn ghost" onClick={onSignOut}>Sign out</button></div>
       </div>
     </div>
   );
 }
+
+function fmtTokens(n: number) { return n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(2)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n); }
+
+function UsageBar({ u }: { u: { used: number; allowance: number; percent: number; warn: boolean; blocked: boolean; resetsOn: string } }) {
+  return (
+    <div className={`usage ${u.blocked ? "blocked" : u.warn ? "warn" : ""}`}>
+      <div className="bar"><i style={{ width: `${Math.min(100, u.percent)}%` }} /></div>
+      <small>{fmtTokens(u.used)} of {fmtTokens(u.allowance)} tokens this month · resets {u.resetsOn}{u.blocked ? " · limit reached" : u.warn ? " · over 80%" : ""}</small>
+    </div>
+  );
+}
+
+function YouSettings({ s }: { s: any }) {
+  return (
+    <>
+      <h3>Your AI allowance</h3>
+      <UsageBar u={s.usage} />
+      <p className="small muted">Counted as input plus output tokens (and cache reads at a tenth). Opening another page starts a fresh chat, which keeps this low.</p>
+      <h3>AI key</h3>
+      <p className="small muted">{s.appKey.set ? `Studio runs on the application key (${s.appKey.hint}${s.appKey.setBy ? `, set by ${s.appKey.setBy}` : s.appKey.source === "env" ? ", from the server's environment" : ""}).` : "No application key yet. A global Admin sets it under AI key and allowances."}</p>
+      <p className="small muted">Model {s.model} · up to {s.maxTurns} turns and ${s.taskBudgetUsd} per task. {s.note}</p>
+    </>
+  );
+}
+
+function AiAdmin() {
+  const [d, setD] = useState<any>(null);
+  const [key, setKey] = useState("");
+  const [def, setDef] = useState("");
+  const [edit, setEdit] = useState<Record<string, string>>({});
+  const [msg, setMsg] = useState("");
+  const load = useCallback(() => api("/api/admin").then((x) => { setD(x); setDef(String(x.defaultAllowance)); }).catch((e) => setMsg((e as Error).message)), []);
+  useEffect(() => { void load(); }, [load]);
+  const put = async (path: string, body: object, done: string) => {
+    setMsg("");
+    try { await api(path, { method: "PUT", body }); await load(); setMsg(done); return true; } catch (e) { setMsg((e as Error).message); return false; }
+  };
+  if (!d) return <p className="muted">{msg || "Loading…"}</p>;
+  return (
+    <>
+      <h3>Application AI key</h3>
+      <p className="small muted">{d.appKey.set ? `Set (${d.appKey.hint})${d.appKey.setBy ? ` by ${d.appKey.setBy}` : d.appKey.source === "env" ? " from STUDIO_ANTHROPIC_API_KEY" : ""}. Every user's chats run on it.` : "Not set: nobody can chat until it is."}</p>
+      <div className="row">
+        <input type="password" placeholder="sk-ant-…" value={key} onChange={(e) => setKey(e.target.value)} aria-label="Anthropic API key" />
+        <button className="btn pri" disabled={!key} onClick={async () => { if (await put("/api/admin/app-key", { apiKey: key }, "Key saved.")) setKey(""); }}>Save</button>
+        {d.appKey.source === "studio" && <button className="btn ghost" onClick={() => put("/api/admin/app-key", { apiKey: "" }, "Key removed.")}>Remove</button>}
+      </div>
+      <h3>Monthly allowance per user</h3>
+      <div className="row">
+        <input inputMode="numeric" value={def} onChange={(e) => setDef(e.target.value.replace(/[^0-9]/g, ""))} aria-label="Default monthly tokens" />
+        <span className="small muted">tokens ({fmtTokens(Number(def) || 0)})</span>
+        <button className="btn pri" disabled={!def || Number(def) === d.defaultAllowance} onClick={() => put("/api/admin/allowance", { default: true, tokens: Number(def) }, "Default allowance saved.")}>Save</button>
+      </div>
+      <h3>Usage in {d.month}</h3>
+      {d.users.length === 0 ? <p className="small muted">Nobody has used Studio yet.</p> : (
+        <table className="usage-table">
+          <thead><tr><th>Person</th><th>Used</th><th>Allowance</th><th /></tr></thead>
+          <tbody>
+            {d.users.map((u: any) => (
+              <tr key={u.userId} className={u.blocked ? "blocked" : u.warn ? "warn" : ""}>
+                <td data-l="Person">{u.name || u.email}<small className="muted"> {u.email}</small></td>
+                <td data-l="Used" className="num">{fmtTokens(u.used)} <small className="muted">{u.percent}%</small></td>
+                <td data-l="Allowance" className="num">
+                  <input inputMode="numeric" value={edit[u.userId] ?? String(u.allowance)} aria-label={`Allowance for ${u.email}`}
+                    onChange={(e) => setEdit((x) => ({ ...x, [u.userId]: e.target.value.replace(/[^0-9]/g, "") }))} />
+                  {u.custom ? <small className="muted"> custom</small> : null}
+                </td>
+                <td>
+                  <button className="btn ghost" disabled={edit[u.userId] === undefined || edit[u.userId] === String(u.allowance)}
+                    onClick={async () => { if (await put("/api/admin/allowance", { userId: u.userId, tokens: Number(edit[u.userId]) }, `Allowance saved for ${u.email}.`)) setEdit((x) => { const y = { ...x }; delete y[u.userId]; return y; }); }}>Save</button>
+                  {u.custom && <button className="btn ghost" onClick={() => put("/api/admin/allowance", { userId: u.userId, tokens: null }, `${u.email} is back on the default.`)}>Default</button>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {msg && <p className="small">{msg}</p>}
+    </>
+  );
+}
+
+const lines = (v: string) => v.split(/\n|,/).map((x) => x.trim()).filter(Boolean);
 
 function PlaceholderForm({ prompt, onSubmit, onCancel }: { prompt: Prompt; onSubmit: (args: Record<string, string>) => void; onCancel: () => void }) {
   const fields = prompt.placeholders.filter((p) => p !== "site");

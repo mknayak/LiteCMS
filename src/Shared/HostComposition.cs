@@ -40,12 +40,25 @@ public static class HostComposition
             ReviewEnabledByDefault = string.Equals(section["Review:Enabled"], "true", StringComparison.OrdinalIgnoreCase),
         };
         if (int.TryParse(section["Review:ModelTimeoutSeconds"], out var rts) && rts > 0) cms.ReviewModelTimeout = TimeSpan.FromSeconds(rts);
+        // Platform guardrails and defaults: deployment config, not per-site settings. Sites tune inside them via versioned review configs.
+        var g = section.GetSection("Review:Guardrails");
+        int GI(string k, int d) => int.TryParse(g[k], out var v) ? v : d;
+        cms.ReviewGuardrails = new LiteCMS.Workflow.ReviewGuardrails(
+            MinThreshold: GI("MinThreshold", 50), MaxTokenBudget: GI("MaxTokenBudget", 100_000),
+            RequireSecondAdmin: !string.Equals(g["RequireSecondAdmin"], "false", StringComparison.OrdinalIgnoreCase),
+            DefaultMinorEditWords: GI("DefaultMinorEditWords", 30), DefaultTokenBudget: GI("DefaultTokenBudget", 15_000),
+            DefaultSpotCheckRate: double.TryParse(g["DefaultSpotCheckRate"], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var sr) ? sr : 0.05,
+            DefaultSharedUsageLimit: GI("DefaultSharedUsageLimit", 10));
         // The organisation's key for review scoring (not a Studio user's key). Without one, review fails closed: drafts go to an Approver.
-        var reviewKey = section["Review:AnthropicApiKey"] ?? config["LITECMS_REVIEW_API_KEY"];
+        // An empty value (e.g. compose passing an unset variable) means "not set", so the next source is tried.
+        static string? Set(string? v) => string.IsNullOrWhiteSpace(v) ? null : v.Trim();
+        var reviewKey = Set(section["Review:AnthropicApiKey"]) ?? Set(config["LITECMS_REVIEW_API_KEY"]) ?? Set(config["STUDIO_ANTHROPIC_API_KEY"]);
         var anthropic = new LiteCMS.AI.AnthropicOptions
         {
             ApiKey = reviewKey ?? "",
             Model = section["Review:Model"] ?? config["LITECMS_REVIEW_MODEL"] ?? "claude-sonnet-5-5",
+            // Small model for brand and terminology judgement; empty = the main model for everything.
+            SmallModel = section["Review:SmallModel"] ?? config["LITECMS_REVIEW_SMALL_MODEL"] ?? "",
             BaseUrl = section["Review:AnthropicBaseUrl"] ?? "https://api.anthropic.com",
         };
         var publishing = new PublishingOptions

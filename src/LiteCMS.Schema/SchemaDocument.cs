@@ -32,6 +32,10 @@ public sealed class SchemaDocument
         return new SchemaDocument(root, ReadZones(root));
     }
 
+    /// <summary>Looks a block of this component may pick (x-variants). Empty: the component has one look.</summary>
+    public IReadOnlyList<string> Variants =>
+        (Root["x-variants"] as JsonArray)?.Select(v => v!.ToString()).ToList() ?? [];
+
     public IEnumerable<string> PropertyNames =>
         (Root["properties"] as JsonObject)?.Select(p => p.Key) ?? [];
 
@@ -49,10 +53,12 @@ public sealed class SchemaDocument
                 if (req.Contains(name)) f["required"] = true;
                 if (p["description"] is JsonNode d) f["description"] = d.DeepClone();
                 if (p["maxLength"] is JsonNode ml) f["maxLength"] = ml.DeepClone();
+                if (p["type"]?.ToString() == "string" && p["enum"] is null) f["format"] = ContentFormats.FormatOf(p);
                 if (p["enum"] is JsonArray en) f["enum"] = en.DeepClone();
                 fields[name] = f;
             }
         o["fields"] = fields;
+        if (Variants.Count > 0) o["variants"] = new JsonArray(Variants.Select(v => (JsonNode)v!).ToArray());
         if (Zones.Count > 0)
         {
             var z = new JsonObject();
@@ -92,6 +98,10 @@ public sealed class SchemaDocument
         if (root["type"]?.ToString() != "object") problems.Add("$: root 'type' must be \"object\".");
         LintNode("$", root, problems, 0);
 
+        if (root["x-variants"] is JsonNode xv &&
+            (xv is not JsonArray va || va.Count == 0 || va.Any(v => v?.GetValueKind() != System.Text.Json.JsonValueKind.String || !Regex.IsMatch(v.GetValue<string>(), "^[a-z][a-z0-9-]*$"))))
+            problems.Add("$.x-variants: must be a non-empty list of lower-case variant names, e.g. [\"default\", \"dark\"].");
+
         if (root["x-zones"] is JsonNode xz)
         {
             if (xz is not JsonObject zones) problems.Add("$.x-zones: must be an object of zone name → { allow, max }.");
@@ -122,6 +132,11 @@ public sealed class SchemaDocument
             return;
         }
         if (type is null) problems.Add($"{path}: missing 'type'.");
+        if (node["x-format"] is JsonNode xf)
+        {
+            if (type != "string") problems.Add($"{path}.x-format: only string fields take a format.");
+            else if (!ContentFormats.All.Contains(xf.ToString())) problems.Add($"{path}.x-format: must be one of {string.Join(", ", ContentFormats.All)}.");
+        }
         else if (!Types.Contains(type)) problems.Add($"{path}: unknown type '{type}'.");
         if (node["x-search"] is JsonNode xs && xs.ToString() is var mark && mark is not ("title" or "body" or "keyword" or "facet" or "none"))
             problems.Add($"{path}.x-search: must be one of title, body, keyword, facet, none.");
@@ -131,6 +146,8 @@ public sealed class SchemaDocument
             if (pn is not JsonObject props) { problems.Add($"{path}.properties: must be an object."); return; }
             foreach (var (name, child) in props)
             {
+                if (ContentFormats.PresentationNames.Contains(name) && (child as JsonObject)?["enum"] is null)
+                    problems.Add($"{path}.{name}: content carries no styling. Declare looks as \"x-variants\" on the component (e.g. [\"default\", \"dark\"]) and authors pick a block variant.");
                 if (child is JsonObject co) LintNode($"{path}.{name}", co, problems, depth + 1);
                 else problems.Add($"{path}.{name}: property definition must be an object.");
             }

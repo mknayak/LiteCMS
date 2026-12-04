@@ -103,7 +103,7 @@ public class AgentReviewTests
             new ModelCheck("Claim: Team plan costs $12 per author", false, "No approved source supports this price."),
             new ModelCheck("Privacy and personal data", true, "None found."),
         ]);
-        var v1 = await EditHomeAsync(cms, author);
+        var v1 = await EditHomeAsync(cms, author, "The Team plan costs $12 per author per month.");
         await new SubmitForApproval(cms.Ctx).ExecuteAsync(author, new SubmitInput("/", Site: "demo"), WriteOptions.Default);
         var r = Assert.Single(await new AgentReviewer(cms.Ctx).RunPendingAsync());
         Assert.Equal(ReviewOutcome.Returned, r.Outcome);
@@ -204,7 +204,7 @@ public class AgentReviewTests
     {
         var (cms, author, _) = await SetupAsync();
         cms.Ctx.ReviewModel = new UnavailableReviewModel();
-        await EditHomeAsync(cms, author);
+        await EditHomeAsync(cms, author, "The Team plan costs $12 per author per month.");
         await new SubmitForApproval(cms.Ctx).ExecuteAsync(author, new SubmitInput("/", Site: "demo"), WriteOptions.Default);
         var r = Assert.Single(await new AgentReviewer(cms.Ctx).RunPendingAsync());
         Assert.Equal(ReviewOutcome.AwaitingApproval, r.Outcome);
@@ -219,7 +219,7 @@ public class AgentReviewTests
         var (cms, author, model) = await SetupAsync();
         model.Unavailable.Add(ReviewDimension.Brand);
         model.Results[ReviewDimension.Policy] = new(40, [new ModelCheck("Claim: 99.99% uptime", false, "No source.")]);
-        await EditHomeAsync(cms, author);
+        await EditHomeAsync(cms, author, "The Team plan costs $12 per author per month.");
         await new SubmitForApproval(cms.Ctx).ExecuteAsync(author, new SubmitInput("/", Site: "demo"), WriteOptions.Default);
         Assert.Equal(ReviewOutcome.Returned, Assert.Single(await new AgentReviewer(cms.Ctx).RunPendingAsync()).Outcome);
     }
@@ -236,6 +236,22 @@ public class AgentReviewTests
         var rule = brand.Checks.Single(c => c.Name == "Banned words");
         Assert.False(rule.Passed);
         Assert.True(rule.Deterministic);
+    }
+
+    [Fact]
+    public async Task Switched_off_dimensions_are_not_checked_and_cannot_fail_the_draft()
+    {
+        var (cms, author, model) = await SetupAsync(J("""{ "enabled": true, "spot_check_rate": 0, "dimensions": { "brand": false, "ui": false } }"""));
+        model.Results[ReviewDimension.Brand] = new(10, [new ModelCheck("Tone of voice", false, "Off-brand.")]);
+        await EditHomeAsync(cms, author, new string('x', 170)); // would fail UI if UI were on
+        await new SubmitForApproval(cms.Ctx).ExecuteAsync(author, new SubmitInput("/", Site: "demo"), WriteOptions.Default);
+        Assert.Equal(ReviewOutcome.AutoApproved, Assert.Single(await new AgentReviewer(cms.Ctx).RunPendingAsync()).Outcome);
+        Assert.DoesNotContain(model.Requests, r => r.Dimension == ReviewDimension.Brand);
+        var dims = (await new GetReview(cms.Ctx).ExecuteAsync(author, "/", "demo")).Latest!.Dimensions;
+        Assert.Equal("Switched off for this site.", dims.Single(d => d.Dimension == "brand").Note);
+        var pol = await new GetReviewPolicy(cms.Ctx).ExecuteAsync(cms.Admin, "demo");
+        Assert.False(pol.Policy["dimensions"]!["brand"]!.GetValue<bool>());
+        Assert.True(pol.Policy["dimensions"]!["intent"]!.GetValue<bool>());
     }
 
     [Fact]
@@ -271,10 +287,22 @@ public class AgentReviewTests
     public async Task Submit_needs_a_brief_with_purpose_and_key_points_when_review_is_on()
     {
         var (cms, author, _) = await SetupAsync();
-        await new UpdateDraft(cms.Ctx).ExecuteAsync(author, new UpdateDraftInput("/", Description: "No brief yet.", Site: "demo"), WriteOptions.Default);
-        var ex = await Assert.ThrowsAsync<CmsException>(() => new SubmitForApproval(cms.Ctx).ExecuteAsync(author, new SubmitInput("/", Site: "demo"), WriteOptions.Default));
+        var page = (await new CreatePage(cms.Ctx).ExecuteAsync(author, new CreatePageInput("demo", "/about", "About us", "Who we are.", "LandingPage"), WriteOptions.Default)).Data.Item.Id;
+        var ex = await Assert.ThrowsAsync<CmsException>(() => new SubmitForApproval(cms.Ctx).ExecuteAsync(author, new SubmitInput(page), WriteOptions.Default));
         Assert.Contains("set_brief", ex.Fix);
         Assert.Contains(ex.Details, d => d.StartsWith("purpose"));
+    }
+
+    [Fact]
+    public async Task Bootstrap_seeds_the_demo_with_review_on_by_default_and_gives_the_home_page_a_brief()
+    {
+        var cms = await CreateAsync(reviewByDefault: true);
+        Assert.Equal("Welcome to LiteCMS", (await cms.LivePageAsync("/"))["meta"]!["title"]!.ToString());
+        var author = await cms.NewAuthorAsync("writer@demo.local");
+        cms.Ctx.ReviewModel = new FakeReviewModel();
+        await new UpdateDraft(cms.Ctx).ExecuteAsync(author, new UpdateDraftInput("/", Description: "A tweak.", Site: "demo"), WriteOptions.Default);
+        await new SubmitForApproval(cms.Ctx).ExecuteAsync(author, new SubmitInput("/", Site: "demo"), WriteOptions.Default); // brief carried over
+        Assert.Equal(ReviewOutcome.AutoApproved, Assert.Single(await new AgentReviewer(cms.Ctx).RunPendingAsync()).Outcome);
     }
 
     [Fact]

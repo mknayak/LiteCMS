@@ -76,6 +76,10 @@ internal sealed class ContentWriter(CmsContext ctx, IStoreSession s)
                     errors.Add(new(path, $"component '{type}' is not registered on this site; use request_schema to ask developers for it."));
                     continue;
                 }
+                if (block["variant"]?.ToString() is string variant && !comp.Doc.Variants.Contains(variant))
+                    errors.Add(new(path + ".variant", comp.Doc.Variants.Count == 0
+                        ? $"component '{type}' has one look; remove 'variant'."
+                        : $"'{variant}' is not a variant of {type}; pick one of {string.Join(", ", comp.Doc.Variants)}."));
                 if (block["inline"] is JsonObject inline)
                     errors.AddRange(ContentValidator.Validate(comp.Doc, inline).Select(e => e with { Path = path + ".inline" + e.Path[1..] }));
                 else if (block["ref"]?.ToString() is string refId)
@@ -108,6 +112,7 @@ internal sealed class ContentWriter(CmsContext ctx, IStoreSession s)
 
         var before = isNew && version.BasedOnVersionId is null ? new JsonObject() : Snapshot(version);
         version.Fields = fields.ToJsonString();
+        version.BlockHashes = LiteCMS.Workflow.ChangeClassifier.BlockHashes(fields).ToJsonString();
         if (meta is not null) version.Meta = meta.ToJson();
         version.SchemaVersionId = schema.Version.Id;
         version.ContentHash = Json.Hash(Json.Canonical(new JsonObject { ["f"] = fields.DeepClone(), ["m"] = Json.ParseObject(version.Meta) }));

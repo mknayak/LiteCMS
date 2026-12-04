@@ -59,6 +59,13 @@ public static class ContentValidator
                 var hasInline = b["inline"] is JsonObject;
                 var hasRef = b["ref"]?.GetValueKind() == JsonValueKind.String;
                 if (hasInline == hasRef) errors.Add(new(bp, "block must have exactly one of 'inline' (object) or 'ref' (item id)."));
+                foreach (var (key, _) in b)
+                    if (!ContentFormats.BlockKeys.Contains(key))
+                        errors.Add(new($"{bp}.{key}", ContentFormats.PresentationNames.Contains(key)
+                            ? "blocks carry no styling; pick a 'variant' the component offers (get_schema lists x-variants)."
+                            : $"is not a block key; blocks have {string.Join(", ", ContentFormats.BlockKeys)}."));
+                if (b["variant"] is JsonNode vn && vn.GetValueKind() != JsonValueKind.String)
+                    errors.Add(new($"{bp}.variant", "must be a string naming one of the component's variants."));
             }
         }
         return errors;
@@ -110,7 +117,9 @@ public static class ContentValidator
                 if (s["minLength"]?.GetValue<int>() is int mn && str.Length < mn) errors.Add(new(path, $"must be at least {mn} characters."));
                 if (s["maxLength"]?.GetValue<int>() is int mx && str.Length > mx) errors.Add(new(path, $"is {str.Length} characters; limit is {mx}."));
                 if (s["pattern"]?.ToString() is string pat && !Regex.IsMatch(str, pat)) errors.Add(new(path, $"must match pattern {pat}."));
-                if (s["format"]?.ToString() is string fmt && !FormatOk(fmt, str)) errors.Add(new(path, $"is not a valid {fmt}."));
+                if (s["format"]?.ToString() is string fmt && fmt != "uri" && !FormatOk(fmt, str)) errors.Add(new(path, $"is not a valid {fmt}."));
+                if (s["enum"] is null)
+                    foreach (var problem in ContentFormats.Check(ContentFormats.FormatOf(s), str)) errors.Add(new(path, problem));
                 break;
             case "integer":
                 if (kind != JsonValueKind.Number || !value.AsValue().TryGetValue<long>(out _)) { errors.Add(new(path, "must be an integer.")); break; }
@@ -136,7 +145,6 @@ public static class ContentValidator
 
     private static bool FormatOk(string format, string s) => format switch
     {
-        "uri" => Uri.TryCreate(s, UriKind.Absolute, out _) || s.StartsWith('/'),
         "email" => Regex.IsMatch(s, @"^[^@\s]+@[^@\s]+\.[^@\s]+$"),
         "date" => DateOnly.TryParse(s, out _),
         "date-time" => DateTimeOffset.TryParse(s, out _),

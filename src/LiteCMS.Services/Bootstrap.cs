@@ -106,10 +106,14 @@ public sealed class Bootstrap(CmsContext ctx)
                   { "id": "b2", "type": "RichText", "inline": { "body": "## How it works\n\nAuthors ask for a page; the AI proposes a URL, title and layout; an approver publishes.\n\n- Channel-neutral JSON\n- Shared blocks by reference\n- Publish in seconds" } },
                   { "id": "b3", "type": "Testimonial", "ref": "{{quote.Id}}" }
                 ] } }
+            """)!.AsObject(), Brief: JsonNode.Parse("""
+            { "audience": "Teams evaluating a headless CMS", "purpose": "Understand what LiteCMS is and how authoring by conversation works",
+              "key_points": ["Content is authored by talking to an AI", "Pages are zones of blocks, shared by reference", "Publishing is fast and channel-neutral"],
+              "call_to_action": "Read about us" }
             """)!.AsObject()), WriteOptions.Default, ct)).Data.Item;
 
         var submit = new SubmitForApproval(ctx);
-        foreach (var id in new[] { image.Id, quote.Id, home.Id }) await submit.ExecuteAsync(dev, new SubmitInput(id, "Seed content"), WriteOptions.Default, ct);
+        foreach (var id in new[] { image.Id, quote.Id, home.Id }) await submit.ExecuteAsync(dev, new SubmitInput(id, "Seed content"), WriteOptions.Default, allowAgentReview: false, ct);
         var approver = await CallerAsync(approverUser.Id, ct);
         foreach (var id in new[] { image.Id, quote.Id })
             await new Approve(ctx).ExecuteAsync(approver, new ApproveInput(id, "Seed", PublishNow: true), WriteOptions.Default, ct);
@@ -139,7 +143,7 @@ public static class StarterSchemas
             "credit": { "type": "string", "x-search": "keyword" } } }
         """),
         ("Hero", "Hero", "component", """
-        { "type": "object", "required": ["title"],
+        { "type": "object", "required": ["title"], "x-variants": ["default", "dark", "centered"],
           "properties": {
             "title": { "type": "string", "maxLength": 90, "x-search": "title" },
             "subtitle": { "type": "string", "maxLength": 200, "x-search": "body" },
@@ -148,7 +152,7 @@ public static class StarterSchemas
         """),
         ("RichText", "Rich text", "component", """
         { "type": "object", "required": ["body"],
-          "properties": { "body": { "type": "string", "maxLength": 20000, "x-search": "body", "description": "Markdown: ## headings, lists, **bold**, [links](/url)" } } }
+          "properties": { "body": { "type": "string", "maxLength": 20000, "x-search": "body", "x-format": "rich", "description": "Rich text: Markdown (## headings, lists, **bold**, [links](/url)) or the allowed HTML tags, no attributes except a href" } } }
         """),
         ("Carousel", "Carousel", "component", """
         { "type": "object", "required": ["slides"],
@@ -161,6 +165,16 @@ public static class StarterSchemas
                   "title": { "type": "string", "maxLength": 80, "x-search": "body" },
                   "caption": { "type": "string", "maxLength": 200, "x-search": "body" },
                   "link": { "type": "object", "x-ref": { "kind": "page" } } } } } } }
+        """),
+        ("Source", "Source document", "content", """
+        { "type": "object", "required": ["title", "body"],
+          "description": "A reference document the policy reviewer can cite: pricing sheets, product facts, or an external reference copied in.",
+          "properties": {
+            "title": { "type": "string", "maxLength": 200, "x-search": "title" },
+            "url": { "type": "string", "format": "uri", "description": "Where it came from, if external" },
+            "publisher": { "type": "string", "maxLength": 200, "x-search": "keyword" },
+            "retrieved": { "type": "string", "format": "date" },
+            "body": { "type": "string", "maxLength": 100000, "x-search": "body", "description": "The source text. Key facts as 'Fact: value' lines are picked up by code." } } }
         """),
         ("Testimonial", "Testimonial", "component", """
         { "type": "object", "required": ["quote", "author"],

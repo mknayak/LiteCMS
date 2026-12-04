@@ -40,6 +40,8 @@ public static class VersionWorkflow
         [(VersionState.InReview, WorkflowAction.ReturnByAgent)] = VersionState.Returned,
         [(VersionState.InReview, WorkflowAction.RouteToApprover)] = VersionState.PendingApproval,
         [(VersionState.InReview, WorkflowAction.AutoApprove)] = VersionState.Approved,
+        // Re-run AI review on a version that went to an Approver only because scoring was unavailable.
+        [(VersionState.PendingApproval, WorkflowAction.StartReview)] = VersionState.InReview,
     };
 
     public static bool CanApply(VersionState from, WorkflowAction action) => Transitions.ContainsKey((from, action));

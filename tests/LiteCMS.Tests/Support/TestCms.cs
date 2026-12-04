@@ -23,15 +23,18 @@ public sealed class TestCms
     public CallerContext Approver { get; private set; } = null!;
     public string AdminToken { get; private set; } = "";
 
-    private TestCms()
+    private TestCms(bool reviewByDefault)
     {
         Compiler = new PublishCompiler(Store, Target, Clock, PublishOptions);
-        Ctx = new CmsContext(Store, Clock, Compiler, Search, Search, new CmsOptions { AuthoringBaseUrl = "https://cms.test", PreviewSigningKey = "test-key", AllowPersonalApiKeys = true });
+        Ctx = new CmsContext(Store, Clock, Compiler, Search, Search, new CmsOptions
+        {
+            AuthoringBaseUrl = "https://cms.test", PreviewSigningKey = "test-key", AllowPersonalApiKeys = true, ReviewEnabledByDefault = reviewByDefault,
+        });
     }
 
-    public static async Task<TestCms> CreateAsync(bool seedDemo = true)
+    public static async Task<TestCms> CreateAsync(bool seedDemo = true, bool reviewByDefault = false)
     {
-        var cms = new TestCms();
+        var cms = new TestCms(reviewByDefault);
         var result = await new Bootstrap(cms.Ctx).RunAsync("admin@demo.local", "Admin", seedDemo);
         cms.AdminToken = result.AdminToken!;
         cms.Admin = await cms.CallerAsync("admin@demo.local");

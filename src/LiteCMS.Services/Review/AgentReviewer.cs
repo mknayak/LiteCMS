@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using System.Text.Json;
 using LiteCMS.Core;
 using LiteCMS.Identity;
@@ -11,10 +12,10 @@ using static LiteCMS.Services.Events;
 namespace LiteCMS.Services.Review;
 
 /// <summary>A dimension as stored in review_run.dimensions and returned to clients.</summary>
-public sealed record DimensionView(string Dimension, bool Passed, int? Score, int? Threshold, bool Skipped, string? Error, IReadOnlyList<ReviewCheck> Checks)
+public sealed record DimensionView(string Dimension, bool Passed, int? Score, int? Threshold, bool Skipped, string? Error, IReadOnlyList<ReviewCheck> Checks, string? Note = null)
 {
     public static DimensionView From(DimensionResult d) =>
-        new(JsonNamingPolicy.SnakeCaseLower.ConvertName(d.Dimension.ToString()), d.Passed, d.Score, d.Threshold, d.Skipped, d.Error, d.Checks);
+        new(JsonNamingPolicy.SnakeCaseLower.ConvertName(d.Dimension.ToString()), d.Passed, d.Score, d.Threshold, d.Skipped, d.Error, d.Checks, d.Note);
 }
 
 public sealed record ReviewRunResult(string RunId, string VersionId, ReviewOutcome Outcome, string? Reason, bool Published);
@@ -25,6 +26,8 @@ public sealed record ReviewRunResult(string RunId, string VersionId, ReviewOutco
 /// </summary>
 public sealed class AgentReviewer(CmsContext ctx)
 {
+    public string ModelName => ctx.ReviewModel.Name;
+
     public static CallerContext AgentCaller(string siteId) => new()
     {
         UserId = ReviewActors.AiAgentUserId, Name = ReviewActors.AiAgentName, Agent = ReviewActors.Agent, AuthMethod = "system", StepUpExempt = true,
@@ -59,7 +62,19 @@ public sealed class AgentReviewer(CmsContext ctx)
     }
 
     private sealed record Prepared(ReviewRun Run, ReviewPolicy Policy, ReviewMaterial Material, DimensionResult Ui,
-        IReadOnlyList<ReviewCheck> BrandRules, IReadOnlyList<ReviewCheck> PolicyRules, string? ForceApproverReason);
+        IReadOnlyList<ReviewCheck> BrandRules, IReadOnlyList<ReviewCheck> PolicyRules, string? ForceApproverReason,
+        ChangeSet Change, ReviewPlan Plan, ScopeLog Log, int UsedOnPages);
+
+    /// <summary>What one review checked and why, and what it cost. Stored as review_run.scope.</summary>
+    private sealed class ScopeLog
+    {
+        public JsonObject Json { get; } = new();
+        public List<(string Check, string Scope, string Model)> Run { get; } = [];
+        public List<(string Check, string Why)> Skipped { get; } = [];
+        public ReviewUsage Usage { get; set; } = ReviewUsage.Zero;
+        public int Estimated { get; set; }
+        public void Add(ReviewUsage? u) { if (u is not null) lock (this) Usage += u; }
+    }
 
     /// <summary>Reviews one version if it is in review and nobody else is on it. Returns null when there was nothing to do.</summary>
     public async Task<ReviewRunResult?> RunAsync(string versionId, CancellationToken ct = default)
@@ -93,7 +108,8 @@ public sealed class AgentReviewer(CmsContext ctx)
             if (cv is null || cv.State != VersionState.InReview) return null;
             var hash0 = ReviewHash.For(cv);
             var now0 = ctx.Clock.UtcNow;
-            var failed = (await claim.Reviews.ListByVersionAsync(cv.Id, ct)).Where(r => r.ReviewHash == hash0 && r.Status == ReviewStatus.Failed).ToList();
+            // Only failures since this round of review started count (a re-run starts afresh).
+            var failed = (await claim.Reviews.ListByVersionAsync(cv.Id, ct)).Where(r => r.ReviewHash == hash0 && r.Status == ReviewStatus.Failed && r.StartedAt >= cv.UpdatedAt).ToList();
             if (failed.Count < ctx.Options.ReviewMaxAttempts && failed.FirstOrDefault() is { FinishedAt: { } last } && now0 - last < ctx.Options.ReviewRetryBackoff) return null;
             run = new ReviewRun
             {
@@ -132,7 +148,7 @@ public sealed class AgentReviewer(CmsContext ctx)
         var now = ctx.Clock.UtcNow;
 
         // Retry policy: a failed run backs off (checked when claiming); after a few failures a person takes over.
-        var failures = (await s.Reviews.ListByVersionAsync(v.Id, ct)).Where(r => r.ReviewHash == run.ReviewHash && r.Status == ReviewStatus.Failed).ToList();
+        var failures = (await s.Reviews.ListByVersionAsync(v.Id, ct)).Where(r => r.ReviewHash == run.ReviewHash && r.Status == ReviewStatus.Failed && r.StartedAt >= v.UpdatedAt).ToList();
         string? forceApprover = failures.Count >= ctx.Options.ReviewMaxAttempts
             ? $"AI review failed {failures.Count} times ({failures[0].Reason}), so a person must check it"
             : null;
@@ -153,8 +169,8 @@ public sealed class AgentReviewer(CmsContext ctx)
             sources.Add(await LoadSourceAsync(s, item.SiteId, src, ct));
 
         var schemaKey = item.SchemaId is null ? null : (await s.Schemas.GetAsync(item.SchemaId, ct))?.Key;
-        var material = new ReviewMaterial(ReviewText.Render(item, v, shared), brief, policy.BrandGuide, sources,
-            $"{Shape.Kind(item.Kind)}{(schemaKey is null ? "" : ":" + schemaKey)}");
+        var fields = Json.ParseObject(v.Fields);
+        var log = new ScopeLog();
 
         var ui = UiDimension(findings);
         var brandRules = new List<ReviewCheck>();
@@ -172,8 +188,138 @@ public sealed class AgentReviewer(CmsContext ctx)
         foreach (var dup in findings.Where(f => f.Check == "duplicates" && f.Severity == Severity.Warning).Take(3))
             policyRules.Add(new ReviewCheck("Overlap with live content", true, dup.Message, Deterministic: true));
 
-        return new Prepared(run, policy, material, ui, brandRules, policyRules, forceApprover);
+        // Active standards (brand and policy) and the versions this review uses.
+        var brandStd = await s.ReviewConfigs.GetActiveAsync(item.SiteId, ReviewConfigKind.Brand, ct);
+        var policyStd = await s.ReviewConfigs.GetActiveAsync(item.SiteId, ReviewConfigKind.Policy, ct);
+        var rulesCfg = await s.ReviewConfigs.GetActiveAsync(item.SiteId, ReviewConfigKind.Rules, ct);
+        var std = StandardsBody.Merge(StandardsBody.Parse(brandStd?.Body), StandardsBody.Parse(policyStd?.Body));
+        run.Standards = new JsonObject { ["rules"] = rulesCfg?.Version, ["brand"] = brandStd?.Version, ["policy"] = policyStd?.Version }.ToJsonString();
+        if (std.Names.Count > 0 || std.Domains.Count > 0)
+            policy = policy with
+            {
+                ProductNames = (policy.ProductNames ?? []).Concat(std.Names).Distinct().ToList(),
+                AllowedLinkDomains = (policy.AllowedLinkDomains ?? []).Concat(std.Domains).Distinct().ToList(),
+            };
+
+        // Step 1: what changed? Compared with the live version; words also counted since the last AI-reviewed version.
+        var isShared = item.Path.StartsWith(Paths.DataRoot + "/", StringComparison.Ordinal);
+        var usedOn = isShared ? (await s.References.ListLiveReferrersAsync([item.Id], ct)).Count : 0;
+        ChangeSet change;
+        try
+        {
+            var live = item.LiveVersionId is { } lid && lid != v.Id ? await s.Versions.GetAsync(lid, ct) : null;
+            var cumulative = 0;
+            var lastAi = (await s.Reviews.QueryAsync(new ReviewRunQuery(item.SiteId, ReviewOutcome.AutoApproved, ItemId: item.Id, Take: 20), ct))
+                .FirstOrDefault(r => r.VersionId != v.Id && UsedAi(r));
+            if (lastAi is not null && live is not null && lastAi.VersionId != live.Id && await s.Versions.GetAsync(lastAi.VersionId, ct) is { } aiV)
+                cumulative = ChangeClassifier.WordsBetween(Json.ParseObject(aiV.Fields), fields);
+            change = ChangeClassifier.Classify(live is null ? null : Snapshot(item, live), Snapshot(item, v), policy.ChangeRules(site.Domains.FirstOrDefault()), isShared, cumulative);
+            log.Json["baseline_version"] = live?.VersionNo;
+            log.Json["cumulative_words"] = cumulative;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // When in doubt, check more: an unclassifiable change gets a full review.
+            change = new ChangeSet(false, [new(ChangeClass.NewPage, "page", "classification failed: " + ex.Message)], 0, 0, ["*"], [], []);
+        }
+        var plan = ChangeClassifier.Plan(change, policy);
+
+        // Code before AI: key facts settle claims they cover; passages are retrieved for the rest.
+        var (factResults, uncovered) = StandardsChecks.KeyFacts(std, plan.ClaimSentences, now);
+        foreach (var f in factResults)
+            policyRules.Add(new ReviewCheck($"Key fact: {Shorten(f.Claim, 80)}", f.Passed, f.Evidence, f.Fact.Source, Deterministic: true));
+        var allPassages = std.Passages.Concat(sources.SelectMany(x => StandardsPreparer.Split(x.Item1, x.Item2))).ToList();
+        List<(string, string)> selected;
+        if (plan.Policy == ReviewScopeKind.Changed)
+        {
+            var (passages, unsourced) = StandardsChecks.Retrieve(allPassages, uncovered);
+            selected = passages.Select(x => (x.Source, x.Text)).ToList();
+            // Code fails only claims that clearly need a source (figures, money, %, product names) when no passage matches them;
+            // anything else is left to the scorer, which may pass well-established general knowledge.
+            var hard = unsourced.Where(c => !policy.GeneralKnowledge || NeedsSource(c, policy.ProductNames ?? [])).ToList();
+            unsourced = hard;
+            if (allPassages.Count > 0)
+                foreach (var claim in unsourced)
+                    policyRules.Add(new ReviewCheck($"Claim: {Shorten(claim, 80)}", false,
+                        "No passage in the site's policy sources matches this claim, so it can't be traced. Add a source or change the claim.", Deterministic: true));
+            var needsAi = uncovered.Except(unsourced).Any() || (allPassages.Count == 0 && uncovered.Count > 0) || change.UnknownLinks.Count > 0
+                          || change.Has(ChangeClass.LargerText) || change.Has(ChangeClass.BlockAdded);
+            if (!needsAi)
+            {
+                plan = plan with { Policy = ReviewScopeKind.None, Skipped = [.. plan.Skipped, ("Policy", factResults.Count > 0
+                    ? "every new claim was settled by the key-facts table or has no source" : "every new claim was settled by code")] };
+            }
+            uncovered = uncovered.Except(unsourced).ToList();
+        }
+        else if (plan.Policy == ReviewScopeKind.Full)
+        {
+            var total = sources.Sum(x => x.Item2.Length);
+            selected = total <= 12_000 && std.Passages.Count == 0 ? sources
+                : StandardsChecks.ForText(allPassages, ReviewText.Render(item, v, shared)).Select(x => (x.Source, x.Text)).ToList();
+        }
+        else selected = [];
+
+        // Terms from the brand standards: code, never tokens.
+        brandRules.AddRange(StandardsChecks.Terms(std, ReviewText.Render(item, v, shared)));
+
+        var guide = std.Rules.Count > 0
+            ? string.Join("\n", std.Rules.Select((r, i) => $"{i + 1}. {r}"))
+            : policy.BrandGuide;
+        var material = new ReviewMaterial(ReviewText.Render(item, v, shared), brief, guide, selected,
+            $"{Shape.Kind(item.Kind)}{(schemaKey is null ? "" : ":" + schemaKey)}")
+        {
+            Outline = ReviewText.Outline(item, v),
+            ChangedText = ReviewText.RenderChanged(item, v, plan.Units, shared),
+            Claims = uncovered,
+            ChangeSummary = change.Describe(),
+            GeneralKnowledge = policy.GeneralKnowledge,
+        };
+
+        // Budget: estimate the AI calls this plan needs before spending anything.
+        var estimate = 0;
+        if (plan.Intent != ReviewScopeKind.None) estimate += ReviewPrompts.Intent(material, plan.Intent).EstimatedTokens;
+        if (plan.Brand != ReviewScopeKind.None) estimate += ReviewPrompts.Brand(material, plan.Brand).EstimatedTokens;
+        if (plan.Policy != ReviewScopeKind.None) estimate += ReviewPrompts.Policy(material, plan.Policy).EstimatedTokens;
+        log.Estimated = estimate;
+        if (forceApprover is null && estimate > policy.TokenBudget)
+            forceApprover = $"This review would need about {estimate:N0} tokens, over the site's budget of {policy.TokenBudget:N0} per review, so a person must check it";
+
+        log.Json["change_classes"] = new JsonArray(change.Findings.Select(f => (JsonNode)new JsonObject
+        {
+            ["class"] = Shape.Enum(f.Class), ["label"] = ChangeSet.Label(f.Class), ["unit"] = f.Unit, ["detail"] = f.Detail,
+        }).ToArray());
+        log.Json["summary"] = change.Describe();
+        log.Json["words_changed"] = change.WordsChanged;
+        log.Json["total_words"] = change.TotalWords;
+        log.Json["claims"] = new JsonArray(plan.ClaimSentences.Select(c => (JsonNode)c!).ToArray());
+        log.Json["unknown_links"] = new JsonArray(change.UnknownLinks.Select(c => (JsonNode)c!).ToArray());
+        log.Json["units"] = new JsonArray(plan.Units.Select(c => (JsonNode)c!).ToArray());
+        log.Json["floors"] = new JsonArray(plan.Floors.Select(c => (JsonNode)c!).ToArray());
+        log.Json["key_facts"] = new JsonArray(factResults.Select(f => (JsonNode)new JsonObject { ["claim"] = f.Claim, ["fact"] = f.Fact.Fact, ["passed"] = f.Passed }).ToArray());
+        log.Json["passages_sent"] = selected.Count;
+        log.Json["budget"] = policy.TokenBudget;
+        foreach (var sk in plan.Skipped) log.Skipped.Add(sk);
+
+        return new Prepared(run, policy, material, ui, brandRules, policyRules, forceApprover, change, plan, log, usedOn);
     }
+
+    private static bool UsedAi(ReviewRun r)
+    {
+        try { return Json.ParseObject(r.Scope)["ai_used"]?.GetValue<bool>() ?? true; } catch { return true; }
+    }
+
+    private static ChangeSnapshot Snapshot(Item item, ItemVersion v)
+    {
+        var meta = PageMeta.Parse(v.Meta);
+        return new ChangeSnapshot(Json.ParseObject(v.Fields), meta.Title, meta.Description, meta.Url ?? Paths.TreePathToUrl(item.Path),
+            Json.Hash(ContentBrief.Parse(v.Brief).ToJson()));
+    }
+
+    private static bool NeedsSource(string claim, IReadOnlyList<string> names) =>
+        System.Text.RegularExpressions.Regex.IsMatch(claim, @"[$€£¥₹]|\d") ||
+        names.Any(n => claim.Contains(n, StringComparison.OrdinalIgnoreCase));
+
+    private static string Shorten(string s, int max) => s.Length <= max ? s : s[..(max - 1)] + "…";
 
     private async Task<(string, string)> LoadSourceAsync(IStoreSession s, string siteId, string reference, CancellationToken ct)
     {
@@ -213,22 +359,60 @@ public sealed class AgentReviewer(CmsContext ctx)
 
     private async Task<IReadOnlyList<DimensionResult>> ScoreAsync(Prepared p, CancellationToken ct)
     {
-        var intent = await ModelDimensionAsync(ReviewPrompts.Intent(p.Material), p.Policy, [], ct);
-        if (intent.Error is null && !intent.Passed)
+        var plan = p.Plan;
+        string Why(string check) => plan.Skipped.FirstOrDefault(x => x.Check == check).Why ?? "not needed for this change";
+        static string ScopeName(ReviewScopeKind k) => k switch
         {
-            // No point checking brand, policy and links on a draft that's about the wrong thing.
-            return [intent,
-                new DimensionResult(ReviewDimension.Brand, [], Skipped: true),
-                new DimensionResult(ReviewDimension.Policy, [], Skipped: true),
-                p.Ui with { Skipped = true }];
+            ReviewScopeKind.Full => "whole page", ReviewScopeKind.Outline => "page outline and brief", ReviewScopeKind.Changed => "changed parts only", _ => "none",
+        };
+
+        DimensionResult intent;
+        if (plan.Intent == ReviewScopeKind.None)
+            intent = new DimensionResult(ReviewDimension.Intent, [], Skipped: true, Note: "AI check not needed: " + Why("Intent") + ".");
+        else
+        {
+            intent = await ModelDimensionAsync(ReviewPrompts.Intent(p.Material, plan.Intent), p.Policy, [], p.Log, ScopeName(plan.Intent), ct);
+            if (intent.Error is null && !intent.Passed)
+            {
+                // No point checking brand, policy and links on a draft that's about the wrong thing.
+                const string why = "Not checked: intent failed.";
+                p.Log.Skipped.Add(("Brand", "intent failed"));
+                p.Log.Skipped.Add(("Policy", "intent failed"));
+                return [intent,
+                    new DimensionResult(ReviewDimension.Brand, [], Skipped: true, Note: why),
+                    new DimensionResult(ReviewDimension.Policy, [], Skipped: true, Note: why),
+                    p.Ui with { Skipped = true, Note = why }];
+            }
         }
-        var brand = ModelDimensionAsync(ReviewPrompts.Brand(p.Material), p.Policy, p.BrandRules, ct);
-        var policy = ModelDimensionAsync(ReviewPrompts.Policy(p.Material), p.Policy, p.PolicyRules, ct);
+        static DimensionResult Off(ReviewDimension d) => new(d, [], Skipped: true, Note: "Switched off for this site.");
+        Task<DimensionResult> Dim(ReviewDimension d, ReviewScopeKind scope, Func<ReviewModelRequest> request, IReadOnlyList<ReviewCheck> rules)
+        {
+            if (scope != ReviewScopeKind.None) return ModelDimensionAsync(request(), p.Policy, rules, p.Log, ScopeName(scope), ct);
+            if (!p.Policy.IsOn(d) && rules.All(r => r.Passed)) return Task.FromResult(Off(d));
+            // Code checks still count when the AI isn't needed.
+            return Task.FromResult(new DimensionResult(d, rules, Note: "AI check not needed: " + Why(d.ToString()) + "."));
+        }
+        var brand = Dim(ReviewDimension.Brand, plan.Brand, () => ReviewPrompts.Brand(p.Material, plan.Brand), p.BrandRules);
+        var policy = Dim(ReviewDimension.Policy, plan.Policy, () => ReviewPrompts.Policy(p.Material, plan.Policy), p.PolicyRules);
         await Task.WhenAll(brand, policy);
-        return [intent, brand.Result, policy.Result, p.Ui];
+        return [intent, brand.Result, policy.Result, p.Policy.IsOn(ReviewDimension.UI) ? p.Ui : Off(ReviewDimension.UI)];
     }
 
-    private async Task<DimensionResult> ModelDimensionAsync(ReviewModelRequest request, ReviewPolicy policy, IReadOnlyList<ReviewCheck> rules, CancellationToken ct)
+    private async Task<DimensionResult> ModelDimensionAsync(ReviewModelRequest request, ReviewPolicy policy, IReadOnlyList<ReviewCheck> rules,
+        ScopeLog log, string scope, CancellationToken ct)
+    {
+        var first = await ScoreOnceAsync(request, policy, rules, log, scope, ct);
+        // Model by job: a borderline score from the small model is re-checked once by the larger one before the draft is returned.
+        if (request.Tier == ModelTier.Small && first.Error is null && first.Score is int sc && first.Threshold is int th && sc < th && sc >= th - 5)
+        {
+            var second = await ScoreOnceAsync(request with { Tier = ModelTier.Large }, policy, rules, log, scope + ", re-checked by the larger model", ct);
+            if (second.Error is null) return second with { Note = $"Borderline score {sc} from the small model; re-checked by the larger model." };
+        }
+        return first;
+    }
+
+    private async Task<DimensionResult> ScoreOnceAsync(ReviewModelRequest request, ReviewPolicy policy, IReadOnlyList<ReviewCheck> rules,
+        ScopeLog log, string scope, CancellationToken ct)
     {
         var threshold = policy.ThresholdFor(request.Dimension);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -236,8 +420,12 @@ public sealed class AgentReviewer(CmsContext ctx)
         try
         {
             var result = await ctx.ReviewModel.ScoreAsync(request, timeout.Token);
-            var checks = result.Checks.Select(c => new ReviewCheck(c.Name, c.Passed, c.Evidence, c.Source)).Concat(rules).ToList();
-            return new DimensionResult(request.Dimension, checks, result.Score, threshold);
+            log.Add(result.Usage);
+            lock (log) log.Run.Add((request.Dimension.ToString(), scope, result.Model ?? ctx.ReviewModel.Name + (request.Tier == ModelTier.Small ? " (small)" : "")));
+            var nearBand = threshold is int t && Math.Abs(result.Score - t) <= 5;
+            var checks = result.Checks.Select(c => new ReviewCheck(c.Name, c.Passed, c.Evidence, c.Source,
+                Reasoning: !c.Passed || nearBand ? c.Reasoning : null)).Concat(rules).ToList();
+            return new DimensionResult(request.Dimension, checks, result.Score, threshold, Note: $"Scope: {scope}.");
         }
         catch (ReviewModelUnavailableException ex)
         {
@@ -264,6 +452,14 @@ public sealed class AgentReviewer(CmsContext ctx)
             var v = await s.Versions.GetAsync(run.VersionId, ct) ?? throw CmsException.NotFound("Version", run.VersionId);
             item = await s.Items.GetAsync(v.ItemId, ct) ?? throw CmsException.NotFound("Item", v.ItemId);
             run.Dimensions = JsonSerializer.Serialize(dims.Select(DimensionView.From), Json.Options);
+            var log = p.Log;
+            log.Json["ai_used"] = log.Run.Count > 0;
+            log.Json["checks_run"] = new JsonArray(log.Run.Select(r => (JsonNode)new JsonObject { ["check"] = r.Check, ["scope"] = r.Scope, ["model"] = r.Model }).ToArray());
+            log.Json["checks_skipped"] = new JsonArray(log.Skipped.DistinctBy(x => x.Check).Select(r => (JsonNode)new JsonObject { ["check"] = r.Check, ["why"] = r.Why }).ToArray());
+            log.Json["estimated_tokens"] = log.Estimated;
+            log.Json["tokens"] = new JsonObject { ["input"] = log.Usage.Input, ["output"] = log.Usage.Output, ["cache_read"] = log.Usage.CacheRead, ["cache_write"] = log.Usage.CacheWrite };
+            run.Scope = log.Json.ToJsonString();
+            run.Tokens = log.Usage.Total;
             run.FinishedAt = now;
             run.Status = ReviewStatus.Completed;
 
@@ -281,7 +477,7 @@ public sealed class AgentReviewer(CmsContext ctx)
             var live = item.LiveVersionId is null ? null : await s.Versions.GetAsync(item.LiveVersionId, ct);
             var schemaKey = item.SchemaId is null ? null : (await s.Schemas.GetAsync(item.SchemaId, ct))?.Key;
             var subject = new ReviewSubject(item.Kind, item.LiveVersionId is not null, meta.Url ?? Paths.TreePathToUrl(item.Path),
-                live is null ? null : PageMeta.Parse(live.Meta).Url ?? Paths.TreePathToUrl(item.Path), schemaKey);
+                live is null ? null : PageMeta.Parse(live.Meta).Url ?? Paths.TreePathToUrl(item.Path), schemaKey, p.UsedOnPages, p.Policy.SharedUsageLimit);
             var decision = p.ForceApproverReason is not null
                 ? new ReviewDecision(ReviewOutcome.AwaitingApproval, WorkflowAction.RouteToApprover, p.ForceApproverReason, false)
                 : ReviewDecider.Decide(p.Policy, dims, subject, v.Id + run.ReviewHash);

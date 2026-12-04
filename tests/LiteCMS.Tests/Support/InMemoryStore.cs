@@ -43,6 +43,9 @@ public sealed class InMemoryStore : IStore
         public Dictionary<string, List<ChannelComponent>> ChannelComponents = new();
         public List<CheckRun> CheckRuns = new();
         public Dictionary<string, ReviewRun> Reviews = new();
+        public Dictionary<string, ReviewConfig> ReviewConfigs = new();
+        public Dictionary<string, ReviewDryRun> DryRuns = new();
+        public Dictionary<string, ReviewAlert> Alerts = new();
         public Dictionary<string, PromptTemplate> Prompts = new();
         public Dictionary<string, Passkey> Passkeys = new();
         public Dictionary<string, Webhook> Webhooks = new();
@@ -81,6 +84,9 @@ public sealed class InMemoryStore : IStore
             ChannelComponents = ChannelComponents.ToDictionary(k => k.Key, v => v.Value.ToList()),
             CheckRuns = CheckRuns.ToList(),
             Reviews = Reviews.ToDictionary(k => k.Key, v => v.Value.Clone()),
+            ReviewConfigs = ReviewConfigs.ToDictionary(k => k.Key, v => v.Value.Clone()),
+            DryRuns = DryRuns.ToDictionary(k => k.Key, v => v.Value.Clone()),
+            Alerts = Alerts.ToDictionary(k => k.Key, v => v.Value.Clone()),
             Prompts = Prompts.ToDictionary(k => k.Key, v => v.Value.Clone()),
             Passkeys = Passkeys.ToDictionary(k => k.Key, v => v.Value.Clone()),
             Webhooks = Webhooks.ToDictionary(k => k.Key, v => v.Value.Clone()),
@@ -100,7 +106,7 @@ public sealed class InMemoryStore : IStore
     private sealed class Session(InMemoryStore store, Data d) : IStoreSession,
         ISiteRepository, ISchemaRepository, IItemRepository, IVersionRepository, IReferenceRepository, IRouteRepository,
         ICommentRepository, ISchemaRequestRepository, IIdentityRepository, IPublishRepository, IAuditRepository, IOutbox, IIdempotencyRepository,
-        IChannelRepository, ICheckRunRepository, IPromptRepository, IAuthRepository, IWebhookRepository, IReviewRunRepository
+        IChannelRepository, ICheckRunRepository, IPromptRepository, IAuthRepository, IWebhookRepository, IReviewRunRepository, IReviewConfigRepository
     {
         private bool _disposed;
         public ISiteRepository Sites => this;
@@ -122,6 +128,7 @@ public sealed class InMemoryStore : IStore
         public IAuthRepository Auth => this;
         public IWebhookRepository Webhooks => this;
         public IReviewRunRepository Reviews => this;
+        public IReviewConfigRepository ReviewConfigs => this;
 
         public Task CommitAsync(CancellationToken ct = default) { store.State = d.Clone(); return Task.CompletedTask; }
         public ValueTask DisposeAsync()
@@ -321,10 +328,35 @@ public sealed class InMemoryStore : IStore
             L(d.Reviews.Values.Where(r => r.VersionId == versionId).OrderByDescending(r => r.StartedAt).Select(r => r.Clone()));
         Task<IReadOnlyList<ReviewRun>> IReviewRunRepository.QueryAsync(ReviewRunQuery q, CancellationToken ct) =>
             L(d.Reviews.Values.Where(r => (q.SiteId is null || r.SiteId == q.SiteId) && (q.Outcome is null || r.Outcome == q.Outcome)
+                    && (q.ItemId is null || r.ItemId == q.ItemId) && (q.Since is null || r.StartedAt >= q.Since)
                     && (q.SpotCheckOpen is null || (q.SpotCheckOpen.Value ? r.SpotCheck && r.SpotCheckVerdict is null : r.SpotCheck && r.SpotCheckVerdict is not null)))
                 .OrderByDescending(r => r.StartedAt).Take(q.Take).Select(r => r.Clone()));
         Task<IReadOnlyList<ReviewRun>> IReviewRunRepository.ListStaleAsync(DateTimeOffset before, CancellationToken ct) =>
             L(d.Reviews.Values.Where(r => r.Status == ReviewStatus.Running && r.StartedAt < before).Select(r => r.Clone()));
+
+        // Review configs
+        Task IReviewConfigRepository.AddAsync(ReviewConfig c, CancellationToken ct)
+        {
+            if (d.ReviewConfigs.Values.Any(x => x.SiteId == c.SiteId && x.Kind == c.Kind && x.Version == c.Version)) throw new InvalidOperationException("duplicate config version");
+            d.ReviewConfigs[c.Id] = c.Clone(); return Task.CompletedTask;
+        }
+        Task IReviewConfigRepository.UpdateAsync(ReviewConfig c, CancellationToken ct)
+        {
+            if (c.Status == ReviewConfigStatus.Active && d.ReviewConfigs.Values.Any(x => x.Id != c.Id && x.SiteId == c.SiteId && x.Kind == c.Kind && x.Status == ReviewConfigStatus.Active))
+                throw new InvalidOperationException("two active configs");
+            d.ReviewConfigs[c.Id] = c.Clone(); return Task.CompletedTask;
+        }
+        Task<ReviewConfig?> IReviewConfigRepository.GetAsync(string id, CancellationToken ct) => R(d.ReviewConfigs.GetValueOrDefault(id)?.Clone());
+        Task<ReviewConfig?> IReviewConfigRepository.GetActiveAsync(string siteId, ReviewConfigKind kind, CancellationToken ct) =>
+            R(d.ReviewConfigs.Values.FirstOrDefault(x => x.SiteId == siteId && x.Kind == kind && x.Status == ReviewConfigStatus.Active)?.Clone());
+        Task<IReadOnlyList<ReviewConfig>> IReviewConfigRepository.ListAsync(string siteId, ReviewConfigKind? kind, int take, CancellationToken ct) =>
+            L(d.ReviewConfigs.Values.Where(x => x.SiteId == siteId && (kind is null || x.Kind == kind)).OrderByDescending(x => x.ProposedAt).ThenByDescending(x => x.Version).Take(take).Select(x => x.Clone()));
+        Task IReviewConfigRepository.AddDryRunAsync(ReviewDryRun r, CancellationToken ct) { d.DryRuns[r.Id] = r.Clone(); return Task.CompletedTask; }
+        Task<ReviewDryRun?> IReviewConfigRepository.GetDryRunAsync(string id, CancellationToken ct) => R(d.DryRuns.GetValueOrDefault(id)?.Clone());
+        Task IReviewConfigRepository.AddAlertAsync(ReviewAlert a, CancellationToken ct) { d.Alerts[a.Id] = a.Clone(); return Task.CompletedTask; }
+        Task IReviewConfigRepository.UpdateAlertAsync(ReviewAlert a, CancellationToken ct) { d.Alerts[a.Id] = a.Clone(); return Task.CompletedTask; }
+        Task<IReadOnlyList<ReviewAlert>> IReviewConfigRepository.ListAlertsAsync(string siteId, bool openOnly, CancellationToken ct) =>
+            L(d.Alerts.Values.Where(a => a.SiteId == siteId && (!openOnly || a.DismissedAt is null)).OrderByDescending(a => a.CreatedAt).Select(a => a.Clone()));
 
         // Prompts
         Task<IReadOnlyList<PromptTemplate>> IPromptRepository.ListAsync(string? siteId, CancellationToken ct) =>

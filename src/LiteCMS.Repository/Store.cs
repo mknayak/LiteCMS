@@ -33,6 +33,7 @@ public interface IStoreSession : IAsyncDisposable
     IAuthRepository Auth { get; }
     IWebhookRepository Webhooks { get; }
     IReviewRunRepository Reviews { get; }
+    IReviewConfigRepository ReviewConfigs { get; }
     Task CommitAsync(CancellationToken ct = default);
 }
 
@@ -289,7 +290,24 @@ public interface IWebhookRepository
     Task<IReadOnlyList<WebhookDelivery>> ClaimDueAsync(DateTimeOffset now, int max, CancellationToken ct = default);
 }
 
-public sealed record ReviewRunQuery(string? SiteId = null, ReviewOutcome? Outcome = null, bool? SpotCheckOpen = null, int Take = 50);
+public sealed record ReviewRunQuery(string? SiteId = null, ReviewOutcome? Outcome = null, bool? SpotCheckOpen = null, int Take = 50,
+    string? ItemId = null, DateTimeOffset? Since = null);
+
+/// <summary>Versioned review rules and standards, their dry runs, and drift alerts.</summary>
+public interface IReviewConfigRepository
+{
+    Task AddAsync(ReviewConfig config, CancellationToken ct = default);
+    Task UpdateAsync(ReviewConfig config, CancellationToken ct = default);
+    Task<ReviewConfig?> GetAsync(string id, CancellationToken ct = default);
+    Task<ReviewConfig?> GetActiveAsync(string siteId, ReviewConfigKind kind, CancellationToken ct = default);
+    /// <summary>Newest first. Kind null: every kind.</summary>
+    Task<IReadOnlyList<ReviewConfig>> ListAsync(string siteId, ReviewConfigKind? kind, int take = 50, CancellationToken ct = default);
+    Task AddDryRunAsync(ReviewDryRun run, CancellationToken ct = default);
+    Task<ReviewDryRun?> GetDryRunAsync(string id, CancellationToken ct = default);
+    Task AddAlertAsync(ReviewAlert alert, CancellationToken ct = default);
+    Task UpdateAlertAsync(ReviewAlert alert, CancellationToken ct = default);
+    Task<IReadOnlyList<ReviewAlert>> ListAlertsAsync(string siteId, bool openOnly, CancellationToken ct = default);
+}
 
 /// <summary>Agent review runs. One running run per version and hash at a time (claimed with <see cref="TryStartAsync"/>).</summary>
 public interface IReviewRunRepository

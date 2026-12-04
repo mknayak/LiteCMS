@@ -99,7 +99,8 @@ public static partial class HtmlRenderer
             sb.Append("<div class=\"lc-block lc-include\" data-include=\"").Append(E(b.Include)).Append("\"></div>\n");
             return;
         }
-        sb.Append("<div class=\"lc-block lc-").Append(E(b.Type.ToLowerInvariant())).Append("\" data-block=\"").Append(E(b.Id)).Append("\">");
+        sb.Append("<div class=\"lc-block lc-").Append(E(b.Type.ToLowerInvariant()))
+            .Append(b.Variant is { Length: > 0 } v && VariantRegex().IsMatch(v) ? $" lc-variant-{v}" : "").Append("\" data-block=\"").Append(E(b.Id)).Append("\">");
         var d = b.Data;
         switch (renderer)
         {
@@ -112,7 +113,7 @@ public static partial class HtmlRenderer
                 sb.Append("</div></div>");
                 break;
             case "RichText":
-                sb.Append(Markdown(S(d, "body") ?? ""));
+                sb.Append(RichText(S(d, "body") ?? ""));
                 break;
             case "Carousel":
                 if (S(d, "title") is string ct) sb.Append("<h2>").Append(E(ct)).Append("</h2>");
@@ -198,6 +199,24 @@ public static partial class HtmlRenderer
 
     private static string E(string? s) => WebUtility.HtmlEncode(s ?? "");
 
+    /// <summary>
+    /// Rich text: allowlisted HTML (when the text starts with a block tag) or the Markdown subset.
+    /// Either way everything is escaped first and only bare allowlisted tags (and a with a safe href) come back.
+    /// </summary>
+    public static string RichText(string text) =>
+        HtmlBlockStart().IsMatch(text) ? Allowlisted(E(text)) : Markdown(text);
+
+    private static string Allowlisted(string escaped)
+    {
+        var s = AllowedTagRegex().Replace(escaped, m => $"<{m.Groups[1].Value}{m.Groups[2].Value.ToLowerInvariant()}>");
+        s = EscapedAnchorRegex().Replace(s, m =>
+        {
+            var url = WebUtility.HtmlDecode(WebUtility.HtmlDecode(m.Groups[1].Value));
+            return $"<a href=\"{E(SafeUrl(url))}\">";
+        });
+        return s.Replace("&lt;/a&gt;", "</a>");
+    }
+
     /// <summary>Small, safe Markdown subset: headings, paragraphs, lists, bold, italic, links. Raw HTML is escaped.</summary>
     public static string Markdown(string md)
     {
@@ -242,9 +261,13 @@ public static partial class HtmlRenderer
         e = LinkRegex().Replace(e, m => $"<a href=\"{(SafeUrl(WebUtility.HtmlDecode(m.Groups[2].Value)) == "#" ? "#" : m.Groups[2].Value)}\">{m.Groups[1].Value}</a>");
         e = BoldRegex().Replace(e, "<strong>$1</strong>");
         e = ItalicRegex().Replace(e, "<em>$1</em>");
-        return e;
+        return Allowlisted(e);
     }
 
+    [GeneratedRegex(@"^\s*<(p|h[2-4]|ul|ol|blockquote|pre)>", RegexOptions.IgnoreCase)] private static partial Regex HtmlBlockStart();
+    [GeneratedRegex(@"&lt;(/?)(p|h2|h3|h4|ul|ol|li|strong|em|blockquote|code|pre|br)\s*/?&gt;", RegexOptions.IgnoreCase)] private static partial Regex AllowedTagRegex();
+    [GeneratedRegex(@"&lt;a\s+href=&quot;([^&]*(?:&amp;[^&]*)*)&quot;\s*&gt;", RegexOptions.IgnoreCase)] private static partial Regex EscapedAnchorRegex();
+    [GeneratedRegex("^[a-z][a-z0-9-]{0,30}$")] private static partial Regex VariantRegex();
     [GeneratedRegex("^#[0-9a-fA-F]{3,8}$")] private static partial Regex AccentRegex();
     [GeneratedRegex(@"^(#{1,6})\s+(.*)$")] private static partial Regex HeadingRegex();
     [GeneratedRegex(@"^\s*[-*]\s+(.*)$")] private static partial Regex ListRegex();
@@ -258,7 +281,7 @@ public static partial class HtmlRenderer
         .lc-header{display:flex;gap:24px;align-items:center;padding:16px 32px;border-bottom:1px solid var(--line)}
         .lc-brand{font-weight:700;color:var(--ink);text-decoration:none}.lc-header nav a{margin-right:16px;color:var(--muted);text-decoration:none}
         main{max-width:960px;margin:0 auto;padding:32px}.lc-title{font-size:2.2rem;line-height:1.2}
-        .lc-hero{display:grid;gap:24px;align-items:center;padding:24px 0}.lc-hero h1{font-size:2.4rem;line-height:1.15;margin:0 0 8px}
+        .lc-variant-dark{background:#111827;color:#f9fafb;padding:24px;border-radius:12px}.lc-variant-centered{text-align:center}.lc-hero{display:grid;gap:24px;align-items:center;padding:24px 0}.lc-hero h1{font-size:2.4rem;line-height:1.15;margin:0 0 8px}
         .lc-hero img{width:100%;height:auto;border-radius:12px}@media(min-width:800px){.lc-hero{grid-template-columns:1fr 1fr}}
         .lc-button{display:inline-block;background:var(--accent);color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none}
         .lc-block{margin:24px 0}.lc-carousel{display:flex;gap:16px;overflow-x:auto;scroll-snap-type:x mandatory}

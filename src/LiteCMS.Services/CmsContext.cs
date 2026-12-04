@@ -42,6 +42,11 @@ public sealed class CmsOptions
     public TimeSpan ReviewRetryBackoff { get; set; } = TimeSpan.FromMinutes(2);
     /// <summary>After this many failed runs of the same content, a person takes over.</summary>
     public int ReviewMaxAttempts { get; set; } = 3;
+    /// <summary>
+    /// Deployment guardrails and defaults for agent review (appsettings LiteCMS:Review:Guardrails). Sites configure inside these
+    /// through versioned review configs; nothing a site Admin proposes can go past them.
+    /// </summary>
+    public LiteCMS.Workflow.ReviewGuardrails ReviewGuardrails { get; set; } = new();
 }
 
 /// <summary>Sign-in administration used by manage_users. Implemented by the auth Enrolment service.</summary>
@@ -81,7 +86,8 @@ public sealed class CmsContext(IStore store, IClock clock, IPublisher publisher,
     public Review.IReviewModel ReviewModel { get; set; } = new Review.UnavailableReviewModel();
 
     /// <summary>The agent review settings that apply to a site.</summary>
-    public LiteCMS.Workflow.ReviewPolicy ReviewPolicyFor(Site site) => LiteCMS.Workflow.ReviewPolicy.FromSettings(site.Settings, Options.ReviewEnabledByDefault);
+    public LiteCMS.Workflow.ReviewPolicy ReviewPolicyFor(Site site) =>
+        LiteCMS.Workflow.ReviewPolicy.FromSettings(site.Settings, Options.ReviewEnabledByDefault, Options.ReviewGuardrails);
 
     public void RequireStepUp(CallerContext caller, string action) => caller.RequireStepUp(Clock.UtcNow, Options.StepUpWindow, Options.StepUpUrl, action);
 }
@@ -120,6 +126,15 @@ internal static class Audit
 /// <summary>Loading helpers that turn "not found" and "no access" into fixable errors.</summary>
 internal static class Load
 {
+    /// <summary>An item by tree path (/web/…, /data/…) or URL (/about); null when there is none.</summary>
+    public static async Task<Item?> ItemByPathOrNullAsync(IStoreSession s, string siteId, string reference, CancellationToken ct)
+    {
+        if (!reference.StartsWith('/')) return null;
+        var isTree = reference.StartsWith(Paths.WebRoot + "/", StringComparison.Ordinal) || reference.StartsWith(Paths.DataRoot + "/", StringComparison.Ordinal);
+        try { return await s.Items.GetByPathAsync(siteId, isTree ? reference : Paths.UrlToTreePath(reference), ct); }
+        catch (CmsException) { return null; }
+    }
+
     public static async Task<Site> SiteAsync(IStoreSession s, string siteKeyOrId, CancellationToken ct)
     {
         var site = siteKeyOrId.StartsWith("site_", StringComparison.Ordinal)

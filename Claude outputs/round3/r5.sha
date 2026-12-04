@@ -1,0 +1,3 @@
+743264d2f2fc22a2242e5faccce2a3fbf36930ff1158a719bbd2368043fb5d86  src/Shared/HostComposition.cs
+29fd3a6297709279b5adb15c42f80b6dd2d94b7dbe31eea2fd587a5d94d84550  docker-compose.yml
+dd60eade7b429c6e19e08ea705c434e108f6c3f40d622a1d1eddca4f85f0bcea  .env.example
